@@ -903,3 +903,11 @@ self.event_processor = EventProcessor(
 - ANSI S1.4 / S1.25 - 声级计标准
 - [NIOSH REL](https://www.cdc.gov/niosh/docs/1998-126/default.html) - 85 dBA / 3 dB / 8h
 - [OSHA PEL/HCA](https://www.osha.gov/laws-regs/regulations/standardnumber/1910/1910.95) - 职业噪声暴露限值
+
+
+## Windows 便携 EXE / 构建文档
+
+- [Windows 构建流程](doc/WINDOWS_BUILD_GUIDE.md)
+- [EXE 安装说明](doc/EXE_INSTALLATION_GUIDE.md)
+- [完整配置与使用说明](doc/EXE_CONFIGURATION_AND_USAGE.md)
+- [校准与 dBFS 说明](doc/CALIBRATION.md)
