@@ -1013,6 +1013,22 @@ def render_system(client: ApiClient, health: dict, retention: dict,
                         st.error(f"保存事件参数失败：{exc}")
 
         st.markdown("**写入校准记录**")
+        st.caption(
+            "dBFS 0 是数字满量程；dB SPL 参考声压固定为 20 µPa。"
+            "校准器给出的是 Pa/原始单位换算系数，不是修改 20 µPa 这个物理常数。")
+        with st.expander("由 94/114 dB 校准器计算 Pa/单位", expanded=False):
+            calc_c = st.columns(2)
+            cal_level = calc_c[0].number_input(
+                "校准器声压级 (dB SPL)", min_value=80.0, max_value=130.0,
+                value=94.0, step=1.0, key="cal_level")
+            cal_raw_rms = calc_c[1].number_input(
+                "校准器原始 RMS（counts/其他单位）", min_value=1e-12,
+                value=1.0, format="%.9f", key="cal_raw_rms")
+            target_pa = 20e-6 * 10 ** (float(cal_level) / 20.0)
+            st.code(
+                f"目标声压 = {target_pa:.9f} Pa\n"
+                f"Pa/单位 = 目标声压 / 原始RMS = {target_pa / float(cal_raw_rms):.9f}",
+                language="text")
         with st.form("calibration_form"):
             c = st.columns(3)
             name = c[0].text_input("校准名称", value="cal-94dB")

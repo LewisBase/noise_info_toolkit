@@ -91,3 +91,37 @@ def test_filename_channel_prefix_overrides_internal_name(tmp_path: Path) -> None
     assert files[0]["channel"] == "CH2"
     assert service.repo.list_file_results(channel="Microphone") == []
     db.close()
+
+
+def test_system_calibration_converts_raw_counts_to_spl(tmp_path: Path) -> None:
+    """A raw/counts TDMS uses the latest system calibration record."""
+    from app.domain.calibration import Calibration
+
+    fs, seconds = 8000, 2
+    t = np.arange(fs * seconds) / fs
+    raw_rms = 0.1
+    signal = raw_rms * np.sqrt(2) * np.sin(2 * np.pi * 1000 * t)
+    path = tmp_path / "raw_mic.tdms"
+    with TdmsWriter(str(path)) as writer:
+        writer.write_segment([ChannelObject(
+            "NoiseData", "Microphone", signal,
+            properties={"wf_increment": 1 / fs,
+                        "wf_start_time": datetime(2026, 1, 1, tzinfo=timezone.utc)})])
+
+    settings = _settings(tmp_path)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    target_pa = 20e-6 * 10 ** (94 / 20)
+    service.repo.add_calibration(
+        Calibration(name="cal-94", unit="counts",
+                    pa_per_unit=target_pa / raw_rms, calibrated=True),
+        "cal-94", "test")
+    service.process_path(path)
+    service.stop()
+
+    files = service.repo.list_file_results(channel="Microphone")
+    assert len(files) == 1
+    assert files[0]["calibrated"] is True
+    assert files[0]["level_unit"] == "dB SPL"
+    assert files[0]["laeq"] == pytest.approx(94.0, abs=0.8)
+    db.close()

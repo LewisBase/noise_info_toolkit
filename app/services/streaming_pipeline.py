@@ -15,6 +15,7 @@ from app.dsp.aggregation import aggregate_segments
 from app.dsp.event_detector import EventConfig, EventDetector
 from app.dsp.filters import design_bands, design_weighting
 from app.dsp.processor import QCThresholds, StreamingNoiseProcessor
+from app.domain.calibration import Calibration
 from app.domain.metrics import Metrics
 from app.services.event_audio import EventAudioCapture, EventClip
 from app.io.tdms_source import TdmsChannelSource
@@ -60,7 +61,8 @@ def process_tdms_file(path: str | Path,
                       source: TdmsChannelSource | None = None,
                       capture: EventAudioCapture | None = None,
                       flush_capture: bool = True,
-                      fallback_fs: int | None = None
+                      fallback_fs: int | None = None,
+                      calibration: Calibration | None = None
                       ) -> FileProcessingResult:
     """Process one TDMS channel in bounded 10 s windows / 1 s sub-blocks."""
     config = config or PipelineConfig()
@@ -69,7 +71,7 @@ def process_tdms_file(path: str | Path,
 
     source = source or TdmsChannelSource(
         path, channel=channel, fallback_fs=fallback_fs)
-    calibration = source.calibration()
+    calibration = calibration or source.calibration()
     channel_name = channel or source.channel_name
     processor = StreamingNoiseProcessor(
         fs=source.fs,

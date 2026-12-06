@@ -329,3 +329,26 @@ D:\NoiseToolkit\tools\uv.exe
 ### 不要把 Linux `.venv` 复制到 Windows
 
 虚拟环境含平台相关解释器和二进制扩展，必须在目标 Windows 上用 `uv sync` 重建。
+
+
+---
+
+## 9. EXE 便携安装器
+
+源码树新增：
+
+```text
+deploy/windows/launcher/
+```
+
+包含：
+
+- `noise_toolkit_launcher.py`：Tkinter 启动器 + 首次配置向导；
+- `build_portable.ps1`：构建便携目录；
+- `NoiseToolkit.iss`：Inno Setup 安装包；
+- `README.md`：构建说明。
+
+该方案使用 embedded Python + 子进程启动 FastAPI/Streamlit，启动器本身
+不导入 Streamlit，页面仍由浏览器展示，避免 PyInstaller 打包 Streamlit
+动态资源的问题。详见
+[`deploy/windows/launcher/README.md`](../deploy/windows/launcher/README.md)。

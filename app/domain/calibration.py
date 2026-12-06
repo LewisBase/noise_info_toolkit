@@ -66,8 +66,11 @@ class Calibration:
                     return lower[name.lower()]
             return default
 
+        # Missing unit is NOT proof of Pa.  A recorder that writes raw counts
+        # without unit metadata must remain uncalibrated and use the explicit
+        # system calibration record (if any).
         unit = str(get("unit_string", "ni_unitdescription", "units",
-                        default="Pa")).strip()
+                        default="")).strip()
         unit_norm = unit.lower().replace(" ", "")
         gain_db = _as_float(get("preamp_gain_db", "preampgaindb"), 0.0) or 0.0
         gain_linear = 10.0 ** (gain_db / 20.0)

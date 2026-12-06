@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.config import Settings
+from app.domain.calibration import Calibration
 from app.dsp.event_detector import EventConfig
 from app.io.tdms_source import TdmsChannelSource
 from app.services.anomalies import AnomalyService
@@ -234,7 +235,10 @@ class ProcessingService:
             return
         logger.info("process start file=%s channel=%s", path.name, channel)
         self.repo.mark_job(job["id"], "running")
-        session_id = self.repo.get_or_create_session(channel)
+        current_cal = self.repo.current_calibration()
+        calibration_id = current_cal.get("id") if current_cal else None
+        session_id = self.repo.get_or_create_session(
+            channel, calibration_id=calibration_id)
         file_result_id = self.repo.get_or_create_file_result(
             str(path), channel, stat.st_size, stat.st_mtime_ns,
             job_id=job["id"], session_id=session_id)
@@ -256,9 +260,22 @@ class ProcessingService:
             source = TdmsChannelSource(
                 path, channel=source_channel,
                 fallback_fs=self.settings.tdms_fallback_fs)
+            file_calibration = source.calibration()
+            # A file with an explicit Pa/V sensitivity is authoritative.  A
+            # raw/counts file uses the latest system calibration record.
+            if not file_calibration.calibrated and current_cal and current_cal.get("calibrated"):
+                file_calibration = Calibration(
+                    name=str(current_cal.get("name", "system")),
+                    unit=str(current_cal.get("unit", "counts")),
+                    pa_per_unit=float(current_cal.get("pa_per_unit", 1.0)),
+                    offset_pa=float(current_cal.get("offset_pa", 0.0)),
+                    offset_db=float(current_cal.get("offset_db", 0.0)),
+                    calibrated=True,
+                )
             result = process_tdms_file(
                 path, config, channel=channel,
                 source=source,
+                calibration=file_calibration,
                 fallback_fs=self.settings.tdms_fallback_fs,
                 capture=self._captures.get(key),
                 flush_capture=False,

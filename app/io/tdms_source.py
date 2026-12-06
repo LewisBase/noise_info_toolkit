@@ -114,7 +114,7 @@ class TdmsChannelSource:
             self.path)
         self.unit = str(_first(
             self.properties, "unit_string", "NI_UnitDescription", "Units",
-            default="Pa"))
+            default=""))
         self.total = int(len(self.channel))
 
     @staticmethod

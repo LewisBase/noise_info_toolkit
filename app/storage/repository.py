@@ -125,7 +125,8 @@ class Repository:
         return session_id
 
     def get_or_create_session(self, channel: str,
-                              profile: str = "NIOSH") -> str:
+                              profile: str = "NIOSH",
+                              calibration_id: int | None = None) -> str:
         with self.db.session_scope() as db:
             row = db.execute(
                 select(SessionRow).where(
@@ -134,8 +135,11 @@ class Repository:
                 ).order_by(SessionRow.start_time_utc.desc())
             ).scalars().first()
             if row is not None:
+                if calibration_id is not None and row.calibration_id is None:
+                    row.calibration_id = calibration_id
                 return row.id
-        return self.create_session(channel=channel, profile=profile)
+        return self.create_session(channel=channel, profile=profile,
+                                   calibration_id=calibration_id)
 
     def close_session(self, session_id: str, total_duration_s: float = 0.0) -> None:
         now = datetime.now(timezone.utc)
