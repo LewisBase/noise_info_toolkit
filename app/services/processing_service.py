@@ -193,11 +193,17 @@ class ProcessingService:
     def process_path(self, path: str | Path,
                      channel: str | None = None) -> None:
         path = Path(path)
-        channels = [channel] if channel else TdmsChannelSource.list_channels(path)
-        if not channels:
-            channels = ["CH1"]
-        for channel_name in channels:
-            self._process_channel(path, channel_name)
+        if channel:
+            internal = TdmsChannelSource.list_channels(path)
+            # Explicit channel can be a logical name (e.g. CH1 from a file
+            # whose internal channel is "Microphone") or an internal name.
+            source_channel = channel if channel in internal else (
+                internal[0] if internal else None)
+            pairs = [(channel, source_channel)]
+        else:
+            pairs = TdmsChannelSource.channel_plan(path)
+        for logical, source_channel in pairs:
+            self._process_channel(path, logical, source_channel)
 
     def _event_settings(self) -> tuple[EventConfig, float, float, float, float]:
         defaults = EventConfig()
@@ -218,7 +224,8 @@ class ProcessingService:
             float(raw.get("min_gap_s", self.settings.event_min_gap_s)),
         )
 
-    def _process_channel(self, path: Path, channel: str) -> None:
+    def _process_channel(self, path: Path, channel: str,
+                         source_channel: str | None = None) -> None:
         stat = path.stat()
         job = self.repo.get_or_create_job(
             file_path=str(path), channel=channel,
@@ -246,8 +253,12 @@ class ProcessingService:
         )
         try:
             key = (session_id, channel)
+            source = TdmsChannelSource(
+                path, channel=source_channel,
+                fallback_fs=self.settings.tdms_fallback_fs)
             result = process_tdms_file(
                 path, config, channel=channel,
+                source=source,
                 fallback_fs=self.settings.tdms_fallback_fs,
                 capture=self._captures.get(key),
                 flush_capture=False,

@@ -2,6 +2,7 @@
 """Lazy TDMS channel reader used by the streaming pipeline."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -36,6 +37,21 @@ def _to_utc(value: Any, fallback: Path) -> datetime:
     return datetime.fromtimestamp(fallback.stat().st_mtime, tz=timezone.utc)
 
 
+_FILENAME_CHANNEL = re.compile(r"^(CH\d+|MIC\d+)(?=$|[_-])", re.IGNORECASE)
+
+
+def filename_channel(path: str | Path) -> str | None:
+    """Return the recorder channel encoded in the file name, if any.
+
+    Field recorders often write one TDMS file per physical channel and use the
+    same internal group/channel name (for example ``Microphone``) in every
+    file: ``CH1_20261205_152250.tdms`` and ``CH2_20261205_152251.tdms``.
+    The file-name prefix is the only channel discriminator in that case.
+    """
+    match = _FILENAME_CHANNEL.match(Path(path).stem)
+    return match.group(1).upper() if match else None
+
+
 class TdmsChannelSource:
     """Read one TDMS group/channel in 10 s windows without whole-file loading."""
 
@@ -49,6 +65,19 @@ class TdmsChannelSource:
                 for channel in group.channels():
                     names.append(str(channel.name))
         return names
+
+    @staticmethod
+    def channel_plan(path: str | Path) -> list[tuple[str, str]]:
+        """Return ``(logical_channel, internal_channel)`` pairs for a file."""
+        internal = TdmsChannelSource.list_channels(path)
+        if not internal:
+            return [("CH1", "CH1")]
+        prefix = filename_channel(path)
+        if prefix:
+            if len(internal) == 1:
+                return [(prefix, internal[0])]
+            return [(f"{prefix}:{name}", name) for name in internal]
+        return [(name, name) for name in internal]
 
     def __init__(self, path: str | Path, group: Optional[str] = None,
                  channel: Optional[str] = None, tdms_file: Any = None,

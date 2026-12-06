@@ -152,3 +152,20 @@ def test_low_frequency_long_block_is_stable() -> None:
     assert np.mean([m.laeq for m in levels]) < np.mean([m.lzeq for m in levels]) - 10
     # Last second must not be much louder than the first (no growing filter).
     assert levels[-1].laeq < levels[0].laeq + 3.0
+
+
+def test_uncalibrated_levels_are_dbfs_not_spl() -> None:
+    from datetime import datetime, timezone
+    from app.domain.calibration import Calibration
+    from app.dsp.filters import design_bands, design_weighting
+
+    fs = 8000
+    x = np.full(fs, 0.1)
+    p = StreamingNoiseProcessor(
+        fs, design_weighting(fs), design_bands(fs),
+        Calibration.uncalibrated("counts"))
+    m = p.process_block(x, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    assert m.calibrated is False
+    assert m.level_unit == "dBFS"
+    # 0.1 RMS -> -20 dBFS, not 0.1 Pa -> ~74 dB SPL.
+    assert m.lzeq == pytest.approx(20 * np.log10(0.1), abs=0.2)

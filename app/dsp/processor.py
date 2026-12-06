@@ -111,6 +111,10 @@ class StreamingNoiseProcessor:
                       duration_s: float | None = None,
                       channel: str = "") -> Metrics:
         x = np.asarray(samples, dtype=np.float64).reshape(-1)
+        # Calibrated samples are Pa (dB SPL); uncalibrated samples are relative
+        # counts (dBFS, reference 1.0).  Never report raw counts against 20 uPa:
+        # that would turn an ordinary count value into a fictitious 110+ dBFS.
+        reference = 20e-6 if self.calibration.calibrated else 1.0
         if x.size == 0:
             raise ValueError("empty audio block")
         duration = float(duration_s) if duration_s is not None else x.size / self.fs
@@ -138,7 +142,7 @@ class StreamingNoiseProcessor:
                 continue
             y = band.process(x)
             y2 = y * y
-            band_spl.append(power_to_db(float(np.mean(y2))))
+            band_spl.append(power_to_db(float(np.mean(y2)), reference))
             band_moments.append(FreqBandMoments(
                 n=int(y.size),
                 s1=float(y.sum()),
@@ -152,19 +156,19 @@ class StreamingNoiseProcessor:
             timestamp_utc=timestamp_utc,
             duration_s=duration,
             channel=channel,
-            laeq=power_to_db(float(np.mean(a2))),
-            lceq=power_to_db(float(np.mean(c2))),
-            lzeq=power_to_db(float(np.mean(z2))),
-            laf=power_to_db(self._laf_a),
-            las=power_to_db(self._las_a),
-            lcf=power_to_db(self._laf_c),
-            lcs=power_to_db(self._las_c),
-            lafmax=power_to_db(float(np.max(laf_a_series))),
-            lasmax=power_to_db(float(np.max(las_a_series))),
-            lcsmax=power_to_db(float(np.max(las_c_series))),
-            lzpeak=peak_to_db(float(np.max(np.abs(x)))),
-            lcpeak=peak_to_db(float(np.max(np.abs(weighted_c)))),
-            lapeak=peak_to_db(float(np.max(np.abs(weighted_a)))),
+            laeq=power_to_db(float(np.mean(a2)), reference),
+            lceq=power_to_db(float(np.mean(c2)), reference),
+            lzeq=power_to_db(float(np.mean(z2)), reference),
+            laf=power_to_db(self._laf_a, reference),
+            las=power_to_db(self._las_a, reference),
+            lcf=power_to_db(self._laf_c, reference),
+            lcs=power_to_db(self._las_c, reference),
+            lafmax=power_to_db(float(np.max(laf_a_series)), reference),
+            lasmax=power_to_db(float(np.max(las_a_series)), reference),
+            lcsmax=power_to_db(float(np.max(las_c_series)), reference),
+            lzpeak=peak_to_db(float(np.max(np.abs(x))), reference),
+            lcpeak=peak_to_db(float(np.max(np.abs(weighted_c))), reference),
+            lapeak=peak_to_db(float(np.max(np.abs(weighted_a))), reference),
             n_samples=n,
             s1=float(x.sum()),
             s2=float(z2.sum()),

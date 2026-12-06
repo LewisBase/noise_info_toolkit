@@ -179,3 +179,31 @@ python -m pytest -q tests
 - 文件结果页增加“该文件 N 个 10 s 窗口”和明细表，明确文件汇总与 10 s 明细的区别。
 - 新增 `doc/EXPORT_SCHEMA.md`，解释 `id/session_id/file_result_id/job_id/event_id` 和 CSV 行含义。
 - 当前测试：默认 `46 passed, 5 skipped`；完整依赖 `51 passed`。
+
+## 现场录音文件的通道命名
+
+部分录音设备每个物理通道生成一个 TDMS 文件，但文件内部统一使用
+`Microphone` 作为 group/channel 名称，例如：
+
+```text
+CH1_20261205_152250.tdms   ← 内部 Microphone
+CH2_20261205_152251.tdms   ← 内部 Microphone
+```
+
+当前适配规则：
+
+1. 文件名前缀匹配 `CH<数字>` 或 `MIC<数字>` 时，前缀作为逻辑通道名；
+2. 内部 group/channel 名称仍用于选择 TDMS 数据；
+3. 无前缀时回退到内部 channel 名称；
+4. 同一文件有多个内部通道且文件名有前缀时，逻辑名为
+   `<前缀>:<内部通道>`。
+
+现场文件验证结果：
+
+- 4 个文件均按 CH1/CH2 分开入库；
+- 每个文件 60 s、2880000 samples，按 48 kHz 回退；
+- 文件无 `unit_string`，因此显示 dBFS，不是 dB SPL；
+- 若需要 dB SPL，必须提供校准记录或写入正确的 Pa 单位/灵敏度。
+
+未校准时，原始计数值按 dBFS 计算（参考值 1.0），不会再错误地按
+20 µPa 显示成 110+ dBFS。

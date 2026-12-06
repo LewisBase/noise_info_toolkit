@@ -80,3 +80,21 @@ def test_uses_configured_fallback_sample_rate(tmp_path: Path) -> None:
                     fallback_fs=48000)
     assert source.fs == 48000
     assert source.sample_rate_estimated is True
+
+
+def test_filename_channel_prefix_is_used_for_field_files() -> None:
+    from app.io.tdms_source import filename_channel
+    assert filename_channel("/data/CH1_20261205_152250.tdms") == "CH1"
+    assert filename_channel("/data/CH2-20261205.tdms") == "CH2"
+    assert filename_channel("/data/Microphone_001.tdms") is None
+
+
+def test_channel_plan_uses_filename_when_internal_name_is_shared(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(
+        TdmsChannelSource, "list_channels",
+        staticmethod(lambda path: ["Microphone"]))
+    path = tmp_path / "CH2_20261205_152251.tdms"
+    assert TdmsChannelSource.channel_plan(path) == [("CH2", "Microphone")]
+    assert TdmsChannelSource.channel_plan(
+        tmp_path / "recording.tdms") == [("Microphone", "Microphone")]
