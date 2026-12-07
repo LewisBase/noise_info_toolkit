@@ -1,5 +1,5 @@
 #define MyAppName "Noise Toolkit"
-#define MyAppVersion "2.0.0-rc5"
+#define MyAppVersion "2.0.0-rc6"
 #define MyAppPublisher "Noise Toolkit"
 #define MyAppExeName "NoiseToolkit.exe"
 

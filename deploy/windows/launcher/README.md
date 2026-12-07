@@ -46,8 +46,27 @@ cd D:\src\noise_info_toolkit
 2. 解压 embedded Python；
 3. 修改 `python311._pth` 启用 `Lib\site-packages` 和 `import site`；
 4. 用 uv 把 Windows 依赖安装到 runtime；
-5. PyInstaller 打包 `NoiseToolkit.exe` 启动器；
-6. 生成可复制到目标机的目录。
+5. 写入 `runtime\sitecustomize.py`，让嵌入式解释器能找到安装根目录
+   （它忽略 `PYTHONPATH`，而 Streamlit 以 `app\web` 作为 `sys.path[0]`）；
+6. PyInstaller 打包 `NoiseToolkit.exe` 启动器；
+7. 生成可复制到目标机的目录。
+
+可选参数：
+
+```powershell
+# 构建机没有 py 启动器时，显式指定 3.11 解释器与 uv
+-PythonExe D:\build\build-venv\Scripts\python.exe `
+-UvExe     D:\build\build-venv\Scripts\uv.exe
+
+# 跳过运行时导入自检（CI/后台任务里自检可能极慢）
+-SkipSmoke
+
+# 只准备 runtime，不构建启动器
+-SkipLauncherBuild
+```
+
+`uv pip install` 已加 `--python <OutputDir>\runtime\python.exe`，确保按 3.11
+解析 wheel（构建机同时装了别的 Python 版本时也不会装错 ABI）。
 
 ## 构建安装包
 
