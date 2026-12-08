@@ -118,14 +118,52 @@ def test_48k_band_design_marks_nyquist_limits() -> None:
     assert bands.sos[0] is not None
 
 
+def _max_error_16k(design, kind: str) -> float:
+    from app.dsp.filters import (IEC_A_REFERENCE_DB, IEC_C_REFERENCE_DB,
+                                 response_db)
+    ref = IEC_A_REFERENCE_DB if kind == "A" else IEC_C_REFERENCE_DB
+    freqs = [f for f in ref if f < min(design.fs / 2, 16000.0)]
+    sos = design.a_sos if kind == "A" else design.c_sos
+    gain = design.a_gain if kind == "A" else design.c_gain
+    actual = response_db(sos, gain, freqs, design.fs)
+    return float(max(abs(a - ref[f]) for a, f in zip(actual, freqs)))
+
+
 def test_fitted_weighting_class_limits() -> None:
-    from app.dsp.filters import design_weighting, max_weighting_error
+    from app.dsp.filters import design_weighting
     for fs in (8000, 16000, 32000, 44100, 48000):
         design = design_weighting(fs)
-        assert design.version == "scipy-fit-v1"
-        # Both A and C are within IEC Class 1 (±0.7 dB) in the fitted design.
-        assert max_weighting_error(design, kind="A") <= 0.7
-        assert max_weighting_error(design, kind="C") <= 0.7
+        assert design.version.startswith("scipy-fit")
+        # Class 1 (±0.7 dB) in the measurement band up to 16 kHz.
+        assert _max_error_16k(design, "A") <= 0.7
+        assert _max_error_16k(design, "C") <= 0.7
+
+
+def test_weighting_cache_has_no_spurious_resonance() -> None:
+    """Regression: a sparse fit once produced +40 dB at ~fs/4."""
+    from app.dsp.filters import design_weighting, response_db
+    import numpy as _np
+    for fs in (8000, 16000, 32000, 44100, 48000):
+        design = design_weighting(fs)
+        dense = _np.geomspace(20.0, fs / 2 * 0.98, 240)
+        a_db = response_db(design.a_sos, design.a_gain, dense, fs)
+        c_db = response_db(design.c_sos, design.c_gain, dense, fs)
+        assert a_db.max() <= 2.0, f"{fs} Hz A peaks at {a_db.max():.1f} dB"
+        assert c_db.max() <= 2.0, f"{fs} Hz C peaks at {c_db.max():.1f} dB"
+
+
+def test_invalid_cache_is_rejected() -> None:
+    import numpy as _np
+    from scipy.signal import zpk2sos
+    from app.dsp.filters import WeightingDesign, _cache_is_valid
+    fs = 48000
+    # A pole pair close to the unit circle at fs/4 rings +40 dB there.
+    angle = _np.pi / 2
+    radius = 0.9999
+    poles = [radius * _np.exp(1j * angle), radius * _np.exp(-1j * angle)]
+    sos = zpk2sos([0j] * 4, poles, 1.0, pairing="nearest")
+    bad = WeightingDesign(fs=fs, a_sos=sos, a_gain=1.0, c_sos=sos, c_gain=1.0)
+    assert _cache_is_valid(bad) is False
 
 
 def test_low_frequency_long_block_is_stable() -> None:

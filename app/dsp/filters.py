@@ -11,6 +11,7 @@ No hand-written biquad difference equations or coefficient tables are used.
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -78,7 +79,7 @@ def _load_cached_weighting(fs: int) -> Optional[WeightingDesign]:
         payload = json.loads(path.read_text())
         if int(payload.get("fs", -1)) != fs:
             return None
-        return WeightingDesign(
+        design = WeightingDesign(
             fs=fs,
             a_sos=np.asarray(payload["a"]["sos"], dtype=np.float64),
             a_gain=float(payload["a"]["gain"]),
@@ -88,6 +89,13 @@ def _load_cached_weighting(fs: int) -> Optional[WeightingDesign]:
         )
     except (KeyError, TypeError, ValueError, OSError):
         return None
+    if not _cache_is_valid(design):
+        warnings.warn(
+            f"ignoring invalid weighting cache for {fs} Hz "
+            "(spurious resonance or IEC error); using matched-z design",
+            RuntimeWarning, stacklevel=3)
+        return None
+    return design
 
 
 def design_weighting(fs: int = 48000) -> WeightingDesign:
@@ -192,3 +200,34 @@ def max_weighting_error(design: WeightingDesign,
     actual = response_db(sos, gain, freqs, design.fs)
     expected = np.array([ref[f] for f in freqs])
     return float(np.max(np.abs(actual - expected)))
+
+
+def _cache_is_valid(design: WeightingDesign) -> bool:
+    """Reject caches with spurious resonances or bad IEC accuracy.
+
+    A sparse least-squares fit can match every reference point while ringing
+    tens of dB *between* points (observed at ~fs/4).  Checking a dense grid
+    catches that; the IEC table check catches plain inaccuracy.
+    """
+    try:
+        dense = np.geomspace(20.0, design.fs / 2 * 0.98, 240)
+        a_db = response_db(design.a_sos, design.a_gain, dense, design.fs)
+        c_db = response_db(design.c_sos, design.c_gain, dense, design.fs)
+        if not (np.all(np.isfinite(a_db)) and np.all(np.isfinite(c_db))):
+            return False
+        if float(np.max(a_db)) > 2.0 or float(np.max(c_db)) > 2.0:
+            return False
+        if float(np.min(a_db)) < -120.0:
+            return False
+        for kind in ("A", "C"):
+            ref = IEC_A_REFERENCE_DB if kind == "A" else IEC_C_REFERENCE_DB
+            freqs = [float(f) for f in ref if f < min(design.fs / 2, 16000.0)]
+            sos = design.a_sos if kind == "A" else design.c_sos
+            gain = design.a_gain if kind == "A" else design.c_gain
+            actual = response_db(sos, gain, freqs, design.fs)
+            expected = np.array([ref[f] for f in freqs])
+            if float(np.max(np.abs(actual - expected))) > 0.7:
+                return False
+        return True
+    except Exception:
+        return False
