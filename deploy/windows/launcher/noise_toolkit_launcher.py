@@ -29,6 +29,10 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from launcher_config import (FIELDS, GROUPS, backend_url, build_env, coerce,
+                             load_values, sample_values, sync_derived,
+                             validate_values)
+
 
 APP_NAME = "Noise Toolkit"
 DEFAULT_API_PORT = 8000
@@ -41,26 +45,15 @@ def app_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def default_config(root: Path) -> dict:
-    data = Path("D:/NoiseData") if Path("D:/").exists() else root / "NoiseData"
-    return {
-        "data_dir": str(data),
-        "api_port": DEFAULT_API_PORT,
-        "ui_port": DEFAULT_UI_PORT,
-        "operator_key": "",
-        "calibrator_key": "",
-        "admin_key": "",
-        "fallback_fs": 48000,
-        "retention_mode": "debug",
-        "start_browser": True,
-    }
-
-
 class Launcher:
     def __init__(self, root: Path):
         self.root = root
         self.config_path = root / "config" / "launcher.json"
-        self.config = self._load_config()
+        self.env_path = root / ".env"
+        self.had_config = self.config_path.exists()
+        self.values = load_values(self.config_path, root)
+        self._last_ui_port = int(self.values.get("ui_port") or DEFAULT_UI_PORT)
+        self.vars: dict[str, tk.Variable] = {}
         self.backend: subprocess.Popen | None = None
         self.frontend: subprocess.Popen | None = None
         self.log_dir = root / "log"
@@ -70,228 +63,216 @@ class Launcher:
 
         self.window = tk.Tk()
         self.window.title(APP_NAME)
-        self.window.geometry("720x500")
-        self.window.minsize(640, 420)
+        self.window.geometry("960x720")
+        self.window.minsize(820, 600)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self._build_ui()
-        if not self.config_path.exists():
-            self.window.after(200, self.open_settings)
+        if not self.had_config:
+            self._set_status("首次使用：请检查配置后点击“保存配置”，再点击“启动”")
 
     # ---------------- config ----------------
-    def _load_config(self) -> dict:
-        data = default_config(self.root)
-        if self.config_path.exists():
+    def _coerce_all(self) -> tuple[dict, list[str]]:
+        values: dict = {}
+        errors: list[str] = []
+        for field in FIELDS:
+            key = field["key"]
             try:
-                stored = json.loads(self.config_path.read_text(encoding="utf-8"))
-                data.update(stored)
-            except Exception:
-                pass
-        return data
+                values[key] = coerce(field, self.vars[key].get())
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                errors.append(f"{field['label']}：{exc}")
+        if not errors:
+            errors.extend(validate_values(values))
+        return values, errors
 
-    def save_config(self) -> bool:
+    def save_config(self, quiet: bool = False) -> bool:
+        values, errors = self._coerce_all()
+        if errors:
+            messagebox.showerror(APP_NAME, "配置有误：\n\n" + "\n".join(errors))
+            return False
+        values = sync_derived(values)
         try:
-            self.config["data_dir"] = self.data_var.get().strip()
-            self.config["api_port"] = int(self.api_var.get())
-            self.config["ui_port"] = int(self.ui_var.get())
-            self.config["operator_key"] = self.operator_var.get().strip()
-            self.config["calibrator_key"] = self.calibrator_var.get().strip()
-            self.config["admin_key"] = self.admin_var.get().strip()
-            self.config["fallback_fs"] = int(self.fs_var.get())
-            self.config["retention_mode"] = self.retention_var.get()
-            self.config["start_browser"] = bool(self.browser_var.get())
-            if not self.config["data_dir"]:
-                raise ValueError("数据目录不能为空")
-            Path(self.config["data_dir"]).mkdir(parents=True, exist_ok=True)
+            data_dir = Path(str(values["data_dir"])).expanduser()
+            if not data_dir.is_absolute():
+                data_dir = self.root / data_dir
+            data_dir.mkdir(parents=True, exist_ok=True)
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self.config_path.write_text(
-                json.dumps(self.config, ensure_ascii=False, indent=2),
+                json.dumps(values, ensure_ascii=False, indent=2,
+                           default=str),
                 encoding="utf-8")
-            self._write_env()
-            self._set_status("配置已保存")
-            return True
-        except Exception as exc:
+            self.env_path.write_text(build_env(values, self.root),
+                                     encoding="utf-8")
+        except OSError as exc:
             messagebox.showerror(APP_NAME, f"保存配置失败：{exc}")
             return False
+        self.values = values
+        self._refresh_derived()
+        if not quiet:
+            self._set_status("配置已保存；如服务正在运行，请“停止”后重新“启动”")
+        return True
 
-    def _write_env(self) -> None:
-        data = Path(self.config["data_dir"]).resolve()
-        api = int(self.config["api_port"])
-        ui = int(self.config["ui_port"])
-        lines = [
-            f"NIT_WATCH_DIR={data.as_posix()}",
-            f"NIT_DB_PATH={(self.root / 'Database' / 'noise_info.db').as_posix()}",
-            f"NIT_EVENT_DIR={(self.root / 'audio_events').as_posix()}",
-            f"NIT_EXPORT_DIR={(self.root / 'exports').as_posix()}",
-            f"NIT_LOG_DIR={(self.root / 'log').as_posix()}",
-            f"NIT_TEMP_DIR={(self.root / 'temp').as_posix()}",
-            f"NIT_TRASH_DIR={(self.root / 'trash').as_posix()}",
-            "NIT_HOST=127.0.0.1",
-            f"NIT_PORT={api}",
-            f"NIT_BACKEND_URL=http://127.0.0.1:{api}",
-            f"NIT_ALLOWED_WATCH_ROOTS=[\"{data.as_posix()}\"]",
-            f"NIT_RETENTION_MODE={self.config['retention_mode']}",
-            "NIT_RETENTION_DRY_RUN=true",
-            "NIT_AUTO_EXPORT_ON_STOP=true",
-            f"NIT_TDMS_FALLBACK_FS={int(self.config['fallback_fs'])}",
-            f"NIT_CORS_ORIGINS=[\"http://127.0.0.1:{ui}\",\"http://localhost:{ui}\"]",
-            f"NIT_OPERATOR_API_KEY={self.config.get('operator_key', '')}",
-            f"NIT_CALIBRATOR_API_KEY={self.config.get('calibrator_key', '')}",
-            f"NIT_ADMIN_API_KEY={self.config.get('admin_key', '')}",
-        ]
-        (self.root / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    def _refresh_derived(self) -> None:
+        if hasattr(self, "backend_var"):
+            self.backend_var.set(backend_url(self.values))
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
-        frame = ttk.Frame(self.window, padding=16)
+        frame = ttk.Frame(self.window, padding=12)
         frame.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(frame, text="噪声信息工具箱", font=("Segoe UI", 18, "bold")).pack(anchor="w")
-        ttk.Label(frame, text="便携式启动器 · 页面在浏览器中打开").pack(anchor="w", pady=(0, 12))
+        ttk.Label(frame, text="噪声信息工具箱",
+                  font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        ttk.Label(frame, text="便携式启动器 · 配置保存到 .env · 页面在浏览器中打开"
+                  ).pack(anchor="w", pady=(0, 8))
 
-        grid = ttk.Frame(frame)
-        grid.pack(fill=tk.X)
-        self.data_var = tk.StringVar(value=self.config["data_dir"])
-        self.api_var = tk.StringVar(value=str(self.config["api_port"]))
-        self.ui_var = tk.StringVar(value=str(self.config["ui_port"]))
-        self.operator_var = tk.StringVar(value=self.config.get("operator_key", ""))
-        self.calibrator_var = tk.StringVar(value=self.config.get("calibrator_key", ""))
-        self.admin_var = tk.StringVar(value=self.config.get("admin_key", ""))
-        self.fs_var = tk.StringVar(value=str(self.config.get("fallback_fs", 48000)))
-        self.retention_var = tk.StringVar(value=self.config.get("retention_mode", "debug"))
-        self.browser_var = tk.BooleanVar(value=self.config.get("start_browser", True))
-
-        rows = [
-            ("监控数据目录", self.data_var, "browse"),
-            ("后端端口", self.api_var, None),
-            ("前端端口", self.ui_var, None),
-            ("TDMS 回退采样率", self.fs_var, None),
-            ("Operator Key", self.operator_var, None),
-            ("Calibrator Key", self.calibrator_var, None),
-            ("Admin Key", self.admin_var, None),
-        ]
-        for row, (label, var, action) in enumerate(rows):
-            ttk.Label(grid, text=label).grid(row=row, column=0, sticky="w", pady=3)
-            entry = ttk.Entry(grid, textvariable=var, show="*" if "Key" in label else "")
-            entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3)
-            if action == "browse":
-                ttk.Button(grid, text="浏览…", command=self.browse_data,
-                           width=8).grid(row=row, column=2)
-        ttk.Label(grid, text="留存模式").grid(row=len(rows), column=0, sticky="w", pady=3)
-        ttk.Combobox(grid, textvariable=self.retention_var,
-                     values=["debug", "production"], state="readonly",
-                     width=12).grid(row=len(rows), column=1, sticky="w", padx=8)
-        ttk.Checkbutton(grid, text="启动后打开浏览器",
-                        variable=self.browser_var).grid(
-            row=len(rows) + 1, column=1, sticky="w", padx=8, pady=3)
-        grid.columnconfigure(1, weight=1)
+        notebook = ttk.Notebook(frame)
+        notebook.pack(fill=tk.BOTH, expand=True)
+        for group in GROUPS:
+            page = ttk.Frame(notebook, padding=10)
+            notebook.add(page, text=group)
+            self._build_group(page, group)
 
         actions = ttk.Frame(frame)
-        actions.pack(fill=tk.X, pady=(12, 4))
-        ttk.Button(actions, text="保存配置", command=self.save_config).pack(side=tk.LEFT)
-        ttk.Button(actions, text="启动", command=self.start).pack(side=tk.LEFT, padx=6)
+        actions.pack(fill=tk.X, pady=(10, 4))
+        ttk.Button(actions, text="保存配置",
+                   command=self.save_config).pack(side=tk.LEFT)
+        ttk.Button(actions, text="启动", command=self.start).pack(side=tk.LEFT,
+                                                              padx=6)
         ttk.Button(actions, text="停止", command=self.stop).pack(side=tk.LEFT)
-        ttk.Button(actions, text="打开页面", command=self.open_page).pack(side=tk.LEFT, padx=6)
-        ttk.Button(actions, text="查看日志", command=self.show_logs).pack(side=tk.LEFT)
+        ttk.Button(actions, text="打开页面",
+                   command=self.open_page).pack(side=tk.LEFT, padx=6)
+        ttk.Button(actions, text="查看日志",
+                   command=self.show_logs).pack(side=tk.LEFT)
+        ttk.Button(actions, text="恢复默认值",
+                   command=self.reset_defaults).pack(side=tk.RIGHT)
 
         self.status_var = tk.StringVar(value="未启动")
         ttk.Label(frame, textvariable=self.status_var,
-                  foreground="#1f6f43").pack(anchor="w", pady=(10, 4))
+                  foreground="#1f6f43").pack(anchor="w", pady=(6, 2))
         ttk.Label(
             frame,
-            text=("首次使用请保存配置。API Key 留空仅适用于本机调试；"
-                  "现场部署请设置随机 Key。"),
-            wraplength=660, foreground="#666666").pack(anchor="w", pady=(4, 0))
+            text=("API Key 全部留空 = 本机无认证调试模式；现场部署请设置随机 Key。"
+                  "修改配置后需要“停止 → 启动”才生效。"),
+            wraplength=900, foreground="#666666").pack(anchor="w")
 
-    def browse_data(self) -> None:
-        selected = filedialog.askdirectory(
-            title="选择监控数据目录",
-            initialdir=self.data_var.get() or str(self.root))
+    def _build_group(self, page: ttk.Frame, group: str) -> None:
+        page.columnconfigure(1, weight=1)
+        row = 0
+        for field in FIELDS:
+            if field["group"] != group:
+                continue
+            key = field["key"]
+            label = ttk.Label(page, text=field["label"])
+            label.grid(row=row, column=0, sticky="w", pady=4)
+            self._build_widget(page, field, row)
+            hint = field.get("hint")
+            if hint:
+                ttk.Label(page, text=hint, foreground="#888888").grid(
+                    row=row, column=3, sticky="w", padx=(8, 0))
+            row += 1
+        if group == "基本":
+            ttk.Separator(page, orient="horizontal").grid(
+                row=row, column=0, columnspan=4, sticky="ew", pady=(10, 6))
+            row += 1
+            ttk.Label(page, text="后端地址（自动生成）").grid(
+                row=row, column=0, sticky="w")
+            self.backend_var = tk.StringVar(value=backend_url(self.values))
+            ttk.Entry(page, textvariable=self.backend_var,
+                      state="readonly").grid(row=row, column=1, sticky="ew",
+                                             padx=6)
+            ttk.Label(page, text="由监听地址和后端端口推导",
+                      foreground="#888888").grid(row=row, column=3,
+                                                 sticky="w", padx=(8, 0))
+        if group == "安全与网络":
+            ttk.Label(page,
+                      text="目录白名单与 CORS 使用 JSON 数组，例如 "
+                           '["D:/NoiseData"]',
+                      foreground="#888888", wraplength=560).grid(
+                row=row, column=0, columnspan=4, sticky="w", pady=(8, 0))
+
+    def _build_widget(self, page: ttk.Frame, field: dict, row: int) -> None:
+        key = field["key"]
+        value = self.values.get(key, "")
+        kind = field["kind"]
+        if kind == "bool":
+            var = tk.BooleanVar(value=bool(value))
+            ttk.Checkbutton(page, variable=var).grid(row=row, column=1,
+                                                     sticky="w", padx=6)
+        elif kind == "choice":
+            var = tk.StringVar(value=str(value))
+            ttk.Combobox(page, textvariable=var, values=field["choices"],
+                         state="readonly", width=16).grid(
+                row=row, column=1, sticky="w", padx=6)
+        elif kind == "json":
+            var = tk.StringVar(value=json.dumps(value, ensure_ascii=False)
+                               if isinstance(value, list) else str(value))
+            ttk.Entry(page, textvariable=var).grid(row=row, column=1,
+                                                   sticky="ew", padx=6)
+        else:
+            var = tk.StringVar(value=str(value))
+            entry = ttk.Entry(page, textvariable=var,
+                              show="*" if kind == "password" else "")
+            entry.grid(row=row, column=1, sticky="ew", padx=6)
+            if field.get("browse"):
+                ttk.Button(page, text="浏览…", width=8,
+                           command=lambda k=key, f=field: self._browse(k, f)
+                           ).grid(row=row, column=2)
+        self.vars[key] = var
+        if key == "ui_port":
+            var.trace_add("write", self._sync_cors)
+
+    def _browse(self, key: str, field: dict) -> None:
+        current = str(self.vars[key].get() or "")
+        if field.get("browse") == "save":
+            selected = filedialog.asksaveasfilename(
+                title="选择数据库文件", defaultextension=".db",
+                initialdir=str(Path(current).parent) if current else str(self.root),
+                initialfile=Path(current).name if current else "noise_info.db")
+        else:
+            selected = filedialog.askdirectory(
+                title=field["label"],
+                initialdir=current if Path(current).is_dir() else str(self.root))
         if selected:
-            self.data_var.set(selected)
+            self.vars[key].set(str(Path(selected).as_posix()))
+
+    def _sync_cors(self, *_args) -> None:
+        """Keep the default CORS origins in step with the UI port."""
+        cors = self.vars.get("cors_origins")
+        port = self.vars.get("ui_port")
+        if cors is None or port is None:
+            return
+        try:
+            new_port = int(port.get())
+        except ValueError:
+            return
+        old_port = getattr(self, "_last_ui_port", new_port)
+        try:
+            current = json.loads(cors.get() or "[]")
+        except ValueError:
+            current = None
+        if current == [f"http://127.0.0.1:{old_port}",
+                       f"http://localhost:{old_port}"]:
+            cors.set(json.dumps([f"http://127.0.0.1:{new_port}",
+                                 f"http://localhost:{new_port}"],
+                                ensure_ascii=False))
+        self._last_ui_port = new_port
+
+    def reset_defaults(self) -> None:
+        if not messagebox.askyesno(APP_NAME, "恢复所有配置项为默认值？"):
+            return
+        self.values = sample_values(self.root)
+        for field in FIELDS:
+            key = field["key"]
+            value = self.values.get(key, "")
+            if field["kind"] == "json" and isinstance(value, list):
+                self.vars[key].set(json.dumps(value, ensure_ascii=False))
+            else:
+                self.vars[key].set(value)
+        self._refresh_derived()
+        self._set_status("已恢复默认值，点击“保存配置”写入 .env")
 
     def _set_status(self, text: str) -> None:
-        self.status_var.set(text)
-
-    def open_settings(self) -> None:
-        """First-run configuration wizard (one page, no .env editing)."""
-        wizard = tk.Toplevel(self.window)
-        wizard.title("首次配置向导")
-        wizard.geometry("660x520")
-        wizard.transient(self.window)
-        wizard.grab_set()
-        frame = ttk.Frame(wizard, padding=16)
-        frame.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(frame, text="首次配置",
-                  font=("Segoe UI", 15, "bold")).pack(anchor="w")
-        ttk.Label(frame, text=("设置数据目录、端口和 API Key。"
-                               "保存后会生成 .env，随后可以点击启动。"),
-                  wraplength=600).pack(anchor="w", pady=(2, 12))
-
-        values = {
-            "data_dir": tk.StringVar(value=self.config["data_dir"]),
-            "api_port": tk.StringVar(value=str(self.config["api_port"])),
-            "ui_port": tk.StringVar(value=str(self.config["ui_port"])),
-            "operator_key": tk.StringVar(value=self.config.get("operator_key", "")),
-            "calibrator_key": tk.StringVar(value=self.config.get("calibrator_key", "")),
-            "admin_key": tk.StringVar(value=self.config.get("admin_key", "")),
-            "fallback_fs": tk.StringVar(value=str(self.config.get("fallback_fs", 48000))),
-            "retention_mode": tk.StringVar(value=self.config.get("retention_mode", "debug")),
-        }
-        grid = ttk.Frame(frame)
-        grid.pack(fill=tk.X)
-        labels = [
-            ("监控数据目录", "data_dir"),
-            ("后端端口", "api_port"),
-            ("前端端口", "ui_port"),
-            ("TDMS 回退采样率", "fallback_fs"),
-            ("Operator Key（可空）", "operator_key"),
-            ("Calibrator Key（可空）", "calibrator_key"),
-            ("Admin Key（可空）", "admin_key"),
-        ]
-        for row, (label, key) in enumerate(labels):
-            ttk.Label(grid, text=label).grid(row=row, column=0, sticky="w", pady=3)
-            ttk.Entry(grid, textvariable=values[key],
-                      show="*" if "Key" in label else "").grid(
-                row=row, column=1, sticky="ew", padx=8, pady=3)
-        ttk.Label(grid, text="留存模式").grid(row=len(labels), column=0,
-                                              sticky="w", pady=3)
-        ttk.Combobox(grid, textvariable=values["retention_mode"],
-                     values=["debug", "production"], state="readonly").grid(
-            row=len(labels), column=1, sticky="w", padx=8)
-        grid.columnconfigure(1, weight=1)
-
-        def choose_dir() -> None:
-            chosen = filedialog.askdirectory(
-                title="选择监控数据目录",
-                initialdir=values["data_dir"].get() or str(self.root))
-            if chosen:
-                values["data_dir"].set(chosen)
-
-        ttk.Button(frame, text="浏览数据目录…", command=choose_dir).pack(
-            anchor="w", pady=(12, 4))
-        warn = ttk.Label(
-            frame,
-            text=("API Key 全部留空 = 本机无认证调试模式；"
-                  "现场部署请设置至少一个随机 Key。"),
-            foreground="#a15c00", wraplength=600)
-        warn.pack(anchor="w", pady=(4, 10))
-
-        def save_and_close() -> None:
-            self.data_var.set(values["data_dir"].get())
-            self.api_var.set(values["api_port"].get())
-            self.ui_var.set(values["ui_port"].get())
-            self.operator_var.set(values["operator_key"].get())
-            self.calibrator_var.set(values["calibrator_key"].get())
-            self.admin_var.set(values["admin_key"].get())
-            self.fs_var.set(values["fallback_fs"].get())
-            self.retention_var.set(values["retention_mode"].get())
-            if self.save_config():
-                wizard.destroy()
-
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill=tk.X, pady=(12, 0))
-        ttk.Button(buttons, text="保存配置", command=save_and_close).pack(side=tk.LEFT)
-        ttk.Button(buttons, text="取消", command=wizard.destroy).pack(
-            side=tk.LEFT, padx=6)
+        if hasattr(self, "status_var"):
+            self.status_var.set(text)
 
     # ---------------- process control ----------------
     def _python(self) -> Path:
@@ -316,10 +297,10 @@ class Launcher:
         if self.backend and self.backend.poll() is None:
             messagebox.showinfo(APP_NAME, "服务已经在运行。")
             return
-        if not self.save_config():
+        if not self.save_config(quiet=True):
             return
-        api = int(self.config["api_port"])
-        ui = int(self.config["ui_port"])
+        api = int(self.values["api_port"])
+        ui = int(self.values["ui_port"])
         for port, name in ((api, "后端"), (ui, "前端")):
             if self._port_busy(port):
                 messagebox.showerror(APP_NAME, f"{name}端口 {port} 已被占用。")
@@ -361,8 +342,8 @@ class Launcher:
         threading.Thread(target=self._wait_ready, daemon=True).start()
 
     def _wait_ready(self) -> None:
-        api = int(self.config["api_port"])
-        ui = int(self.config["ui_port"])
+        api = int(self.values["api_port"])
+        ui = int(self.values["ui_port"])
         url = f"http://127.0.0.1:{api}/health/ready"
         deadline = time.time() + 60
         while time.time() < deadline:
@@ -374,7 +355,7 @@ class Launcher:
                     if response.status == 200:
                         self.window.after(0, lambda: self._set_status(
                             f"运行中 · http://127.0.0.1:{ui}"))
-                        if self.config.get("start_browser", True):
+                        if self.values.get("start_browser", True):
                             webbrowser.open(f"http://127.0.0.1:{ui}")
                         return
             except Exception:
@@ -392,11 +373,10 @@ class Launcher:
                     process.kill()
         self.frontend = None
         self.backend = None
-        if hasattr(self, "status_var"):
-            self._set_status("已停止")
+        self._set_status("已停止")
 
     def open_page(self) -> None:
-        webbrowser.open(f"http://127.0.0.1:{int(self.config['ui_port'])}")
+        webbrowser.open(f"http://127.0.0.1:{int(self.values.get('ui_port') or DEFAULT_UI_PORT)}")
 
     def show_logs(self) -> None:
         text = []

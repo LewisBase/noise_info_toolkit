@@ -43,18 +43,20 @@ D:\NoiseToolkit\config\launcher.json
 D:\NoiseToolkit\.env
 ```
 
-可配置项：
+可配置项（“配置”页 6 个标签页，覆盖 `.env` 全部配置项）：
 
-| 项目 | 默认 | 说明 |
-|---|---|---|
-| 监控数据目录 | `D:\NoiseData` | 新 TDMS 的目录 |
-| 后端端口 | 8000 | FastAPI |
-| 前端端口 | 8501 | Streamlit |
-| TDMS 回退采样率 | 48000 | 文件无采样率时使用 |
-| 留存模式 | debug | 验收前不要改 production |
-| Operator Key | 空 | 操作角色 |
-| Calibrator Key | 空 | 校准角色 |
-| Admin Key | 空 | 管理角色 |
+| 标签页 | 内容 |
+|---|---|
+| 基本 | 监控数据目录、后端/前端端口、监听地址、显示时区、启动后打开浏览器 |
+| 目录 | 数据库文件、日志、事件音频、导出、临时、回收站目录 |
+| 处理 | 读取窗口、分析步长、入库窗口、滤波器阶数、文件稳定等待、TDMS 回退采样率、最大文件字节数、事件音频编码 |
+| 事件 | 事件前置/后置/最长/最小间隔 |
+| 留存与导出 | 留存模式、原始/事件音频保留天数、留存演练、停止自动导出 |
+| 安全与网络 | Operator/Calibrator/Admin Key、旧版 Key、目录白名单、CORS 来源、必须校准 |
+
+点击“保存配置”会同时写入 `config\launcher.json` 与 `.env`；
+写入前会校验端口、窗口/步长、事件时长、JSON 数组等约束，校验失败会列
+出具体项且不保存。底部“恢复默认值”可一键回到出厂配置。
 
 注意：
 
@@ -326,13 +328,18 @@ pa_per_unit = (20e-6 × 10^(dB/20)) / raw_rms
 
 ### 6.4 导出
 
-停止监测后自动生成：
+停止监测后自动按通道生成：
 
 ```text
-exports\file_results_*.csv
-exports\results_*.csv
-exports\events_*.csv
+exports\file_results_CH1_<时间>.csv
+exports\results_CH1_<时间>.csv
+exports\events_CH1_<时间>.csv
 ```
+
+CH2 等其它通道各自一套文件，互不混写；事件音频也按通道分目录存放在
+`audio_events\CH1\`、`audio_events\CH2\`。手动导出接口
+`POST /api/v1/export` 返回同样的按通道路径映射（键为
+`metrics:<通道>`、`file_results:<通道>`、`events:<通道>`）。
 
 ---
 

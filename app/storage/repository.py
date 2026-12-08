@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -312,12 +313,20 @@ class Repository:
                 row.source_deleted_at = datetime.now(timezone.utc)
 
     # ---------------- export ----------------
+    @staticmethod
+    def _safe_channel_name(channel: str | None) -> str:
+        """File-name-safe channel label (``CH1:Microphone`` -> ``CH1_Microphone``)."""
+        text = (channel or "unknown").strip() or "unknown"
+        return re.sub(r"[^0-9A-Za-z._-]+", "_", text).strip("_") or "unknown"
+
     def export_results_csv(self, export_dir: Path,
                            limit: int = 200000) -> dict[str, str]:
-        """Write all metric/event rows to timestamped UTF-8-BOM CSVs.
+        """Write metric/event/file-result rows to per-channel CSVs.
 
-        This is the field hand-off format; JSON columns are serialized so the
-        table remains one row per 10 s window.
+        Each channel gets its own ``results_<channel>_<stamp>.csv``,
+        ``file_results_<channel>_<stamp>.csv`` and
+        ``events_<channel>_<stamp>.csv``, so CH1 and CH2 recordings never share
+        a result file.  Returned keys are ``metrics:<channel>`` etc.
         """
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -337,38 +346,38 @@ class Repository:
                 select(FileResultRow).order_by(FileResultRow.created_at.asc())
             ).scalars().all()
             files = [self._file_result_dict(row) for row in file_rows]
-        if metrics:
-            path = export_dir / f"results_{stamp}.csv"
+
+        def by_channel(items: list[dict]) -> dict[str, list[dict]]:
+            grouped: dict[str, list[dict]] = {}
+            for item in items:
+                grouped.setdefault(str(item.get("channel") or "unknown"),
+                                   []).append(item)
+            return grouped
+
+        def write(file_kind: str, key_kind: str, channel: str,
+                  channel_rows: list[dict], json_keys: tuple[str, ...]) -> None:
+            name = self._safe_channel_name(channel)
+            path = export_dir / f"{file_kind}_{name}_{stamp}.csv"
             with path.open("w", encoding="utf-8-sig", newline="") as handle:
-                fieldnames = list(metrics[0].keys())
+                fieldnames = list(channel_rows[0].keys())
                 writer = csv.DictWriter(handle, fieldnames=fieldnames)
                 writer.writeheader()
-                for row in metrics:
+                for row in channel_rows:
                     clean = dict(row)
-                    for key in ("freq_spl", "freq_moments"):
-                        clean[key] = json.dumps(clean.get(key), ensure_ascii=False)
+                    for key in json_keys:
+                        clean[key] = json.dumps(clean.get(key),
+                                                ensure_ascii=False)
                     writer.writerow(clean)
-            paths["metrics"] = str(path)
-        if files:
-            path = export_dir / f"file_results_{stamp}.csv"
-            with path.open("w", encoding="utf-8-sig", newline="") as handle:
-                fieldnames = list(files[0].keys())
-                writer = csv.DictWriter(handle, fieldnames=fieldnames)
-                writer.writeheader()
-                writer.writerows(files)
-            paths["file_results"] = str(path)
-        if events:
-            path = export_dir / f"events_{stamp}.csv"
-            with path.open("w", encoding="utf-8-sig", newline="") as handle:
-                fieldnames = list(events[0].keys())
-                writer = csv.DictWriter(handle, fieldnames=fieldnames)
-                writer.writeheader()
-                for row in events:
-                    clean = dict(row)
-                    for key in ("trigger_flags",):
-                        clean[key] = json.dumps(clean.get(key), ensure_ascii=False)
-                    writer.writerow(clean)
-            paths["events"] = str(path)
+            paths[f"{key_kind}:{channel}"] = str(path)
+
+        for channel, channel_rows in by_channel(metrics).items():
+            write("results", "metrics", channel, channel_rows,
+                  ("freq_spl", "freq_moments"))
+        for channel, channel_rows in by_channel(files).items():
+            write("file_results", "file_results", channel, channel_rows, ())
+        for channel, channel_rows in by_channel(events).items():
+            write("events", "events", channel, channel_rows,
+                  ("trigger_flags",))
         return paths
 
     # ---------------- file results ----------------

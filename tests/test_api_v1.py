@@ -79,5 +79,5 @@ def test_api_latest_history_and_health(tmp_path: Path) -> None:
         assert client.get("/api/v1/retention/status").json()["mode"] == "debug"
         assert client.post("/api/v1/retention/preview").json()["deleted"] == 0
         stopped = client.post("/api/v1/monitor/stop").json()
-        assert "metrics" in stopped["export"]
-        assert Path(stopped["export"]["metrics"]).is_file()
+        assert "metrics:CH1" in stopped["export"]
+        assert Path(stopped["export"]["metrics:CH1"]).is_file()
