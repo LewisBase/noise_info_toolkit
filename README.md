@@ -72,6 +72,23 @@
 - **事件音频**：自动保存事件前后的音频片段（WAV格式）
 - **EventLog**：记录事件的起止时间、峰值、SEL、峰度等指标
 
+## 分析报告与案例
+
+### CH1 / CH2 双通道对比（2026-12-05 现场数据）
+
+基于 `audio_files/` 中 4 个现场 TDMS 的独立复算，结论如下：
+
+- **两通道不能当等效通道**：宽带差 3.2–3.8 dB，峰值差 12–13 dB，CH2 峭度 10.1–17.7（CH1 3.1–3.6）。
+- 差异**不是未校准**，也**不支持“距离差巨大”**：1–2 kHz 几乎一致；420 Hz CH2 高 5.5–5.8 dB，1261 Hz 仅差约 0–1 dB。
+- 更可能是**固定的频率相关传递差**（麦克风或摆位/房间）与 **CH2 局部间歇性低频/脉冲干扰** 的叠加；其中“麦克风本身”与“摆位/房间”目前无法区分。
+- **哪支麦克风更好不能由这批数据判定**，需并排同点、交换通道/线缆、94 dB 标定。
+
+文档：
+
+- [技术报告](doc/ch1_ch2_analysis_20261211/CH1_CH2双通道分析报告_20261211_修订版.md)
+- [白话讲解](doc/ch1_ch2_analysis_20261211/CH1_CH2双通道分析报告_白话讲解.md)
+- [目录索引](doc/ch1_ch2_analysis_20261211/README.md)
+
 ## 技术架构
 
 ### 后端 (FastAPI)
@@ -911,3 +928,4 @@ self.event_processor = EventProcessor(
 - [EXE 安装说明](doc/EXE_INSTALLATION_GUIDE.md)
 - [完整配置与使用说明](doc/EXE_CONFIGURATION_AND_USAGE.md)
 - [校准与 dBFS 说明](doc/CALIBRATION.md)
+- [CH1/CH2 双通道分析（技术报告 + 白话讲解）](doc/ch1_ch2_analysis_20261211/README.md)
