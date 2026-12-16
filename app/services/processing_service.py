@@ -50,13 +50,17 @@ def wait_stable(path: Path, stable_s: float = 2.0,
 
 class ProcessingService:
     def __init__(self, settings: Settings, database: Database | None = None,
-                 queue_size: int = 1000, event_bus: EventBus | None = None):
+                 queue_size: int = 0, event_bus: EventBus | None = None):
+        # ``queue_size=0`` means an unbounded queue.  A bounded queue used to
+        # silently drop the tail of a startup backlog (for example 14k files
+        # after a multi-day outage) once it reached 1000 entries.
         self.settings = settings
         self.database = database or Database(settings.db_path)
         self.repo = Repository(self.database)
         self.event_bus = event_bus
         self.anomalies = AnomalyService(sink=self._record_system_event)
         self._queue: queue.Queue[Path] = queue.Queue(maxsize=queue_size)
+        self._enqueue_lock = threading.Lock()
         self._stop = threading.Event()
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._observer = None
@@ -66,6 +70,12 @@ class ProcessingService:
         self._captures: dict[tuple[str, str], EventAudioCapture] = {}
         self._last_file_results: dict[tuple[str, str], int] = {}
         self._known_files: dict[Path, tuple[int, int]] = {}
+        self._last_scan_at_utc = None
+        self._last_scan_found = 0
+        self._last_scan_enqueued = 0
+        self._processed_results = 0
+        self._last_processed_at_utc = None
+        self._last_processed_file: str | None = None
 
     def _record_system_event(self, event) -> int:
         event_id = self.repo.insert_system_event(event)
@@ -85,9 +95,12 @@ class ProcessingService:
         self._started = True
         self.started_at_utc = datetime.now(timezone.utc)
         logger.info("monitor start watch_dir=%s", self.settings.watch_dir)
-        self.scan_existing()
+        # Start the watcher before the scan so files created during a long
+        # backlog scan are not missed.  The worker then drains while scanning
+        # instead of filling the queue before any processing can begin.
         self._start_watcher()
         self._worker.start()
+        self.scan_existing()
 
     def stop(self, timeout: float = 30.0) -> None:
         logger.info("monitor stop watch_dir=%s", self.settings.watch_dir)
@@ -106,11 +119,42 @@ class ProcessingService:
         self._started = False
 
     def scan_existing(self) -> int:
-        count = 0
-        for path in sorted(self.settings.watch_dir.rglob("*.tdms")):
+        found = 0
+        enqueued = 0
+        candidates: list[tuple[int, str, Path]] = []
+        try:
+            for path in self.settings.watch_dir.rglob("*.tdms"):
+                if self._stop.is_set():
+                    break
+                if path.suffix.lower() != ".tdms" or not path.is_file():
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                found += 1
+                candidates.append((stat.st_mtime_ns, str(path), path))
+        except OSError:
+            logger.exception("scan existing failed watch_dir=%s",
+                             self.settings.watch_dir)
+            candidates = []
+        # Process oldest files first.  Sorting by path put every CH1 file
+        # before CH2 (and all old date folders first), starving other channels.
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _, _, path in candidates:
+            if self._stop.is_set():
+                break
             if self._enqueue(path):
-                count += 1
-        return count
+                enqueued += 1
+        self._last_scan_at_utc = datetime.now(timezone.utc)
+        self._last_scan_found = found
+        self._last_scan_enqueued = enqueued
+        if found or enqueued:
+            logger.info(
+                "scan existing watch_dir=%s found=%d enqueued=%d queue=%d",
+                self.settings.watch_dir, found, enqueued,
+                self._queue.qsize())
+        return enqueued
 
     def _enqueue(self, path: Path) -> bool:
         if path.suffix.lower() != ".tdms" or not path.is_file():
@@ -120,16 +164,28 @@ class ProcessingService:
             signature = (stat.st_size, stat.st_mtime_ns)
         except OSError:
             return False
-        if self._known_files.get(path) == signature:
-            return False
-        self._known_files[path] = signature
-        try:
-            self._queue.put_nowait(path)
-            return True
-        except queue.Full:
+        overflow = False
+        with self._enqueue_lock:
+            if self._known_files.get(path) == signature:
+                return False
+            try:
+                self._queue.put_nowait(path)
+            except queue.Full:
+                overflow = True
+            else:
+                # Only remember files that actually entered the queue.  Marking
+                # a dropped file as known prevented every future rescan from
+                # retrying it.
+                self._known_files[path] = signature
+                return True
+        if overflow:
+            # Keep the anomaly event for the UI, but also make it visible in
+            # backend.log instead of failing silently.
+            logger.error("queue overflow while enqueueing %s (queue_size=%d)",
+                         path, self._queue.maxsize)
             self.anomalies.record("queue_overflow", 3,
                                   f"queue full while enqueueing {path}")
-            return False
+        return False
 
     def _start_watcher(self) -> None:
         try:
@@ -157,8 +213,11 @@ class ProcessingService:
 
         try:
             self._observer = Observer()
+            # Field recordings are written into date/session subdirectories
+            # below the configured root, so a non-recursive watch misses every
+            # new file until the next manual restart.
             self._observer.schedule(Handler(), str(self.settings.watch_dir),
-                                    recursive=False)
+                                    recursive=True)
             self._observer.start()
         except Exception as exc:
             self._observer = None
@@ -169,15 +228,17 @@ class ProcessingService:
 
     # ---------------- worker ----------------
     def _run(self) -> None:
-        last_scan = 0.0
+        last_scan = time.monotonic()
         while not self._stop.is_set():
-            # If inotify/watchdog is unavailable (for example the Windows or
-            # container inotify limit is exhausted), keep working by polling.
-            if self._observer is None:
-                now = time.monotonic()
-                if now - last_scan >= 2.0:
-                    last_scan = now
-                    self.scan_existing()
+            # With a healthy watchdog this is a low-frequency safety net that
+            # catches missed events and retries queue-overflow files.  Without
+            # a watchdog it falls back to the original 2 s polling loop.
+            interval = (2.0 if self._observer is None else
+                        max(1.0, float(self.settings.rescan_interval_s)))
+            now = time.monotonic()
+            if now - last_scan >= interval:
+                last_scan = now
+                self.scan_existing()
             try:
                 path = self._queue.get(timeout=0.5)
             except queue.Empty:
@@ -305,6 +366,9 @@ class ProcessingService:
             self.repo.mark_job(job["id"], "failed", str(exc))
             raise
         self.repo.mark_job(job["id"], "done")
+        self._processed_results += 1
+        self._last_processed_at_utc = datetime.now(timezone.utc)
+        self._last_processed_file = str(path)
         logger.info("process done file=%s channel=%s", path.name, channel)
 
     def _on_window(self, session_id: str, channel: str, row,
@@ -345,10 +409,20 @@ class ProcessingService:
             "monitoring": self._started,
             "watching": self._observer is not None,
             "queue_depth": self._queue.qsize(),
+            "queue_limit": self._queue.maxsize,
             "last_error": self._last_error,
             "retention_mode": self.settings.retention_mode,
             "watch_dir": str(self.settings.watch_dir),
             "started_at": (self.started_at_utc.isoformat()
                            if self.started_at_utc else None),
             "worker_alive": self._worker.is_alive(),
+            "last_scan_at": (self._last_scan_at_utc.isoformat()
+                             if self._last_scan_at_utc else None),
+            "last_scan_found": self._last_scan_found,
+            "last_scan_enqueued": self._last_scan_enqueued,
+            "processed_results": self._processed_results,
+            "last_processed_at": (self._last_processed_at_utc.isoformat()
+                                  if self._last_processed_at_utc else None),
+            "last_processed_file": self._last_processed_file,
+            "rescan_interval_s": self.settings.rescan_interval_s,
         }

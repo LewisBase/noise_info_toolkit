@@ -2,6 +2,8 @@
 """ProcessingService -> SQLite end-to-end test (real TDMS)."""
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -124,4 +126,85 @@ def test_system_calibration_converts_raw_counts_to_spl(tmp_path: Path) -> None:
     assert files[0]["calibrated"] is True
     assert files[0]["level_unit"] == "dB SPL"
     assert files[0]["laeq"] == pytest.approx(94.0, abs=0.8)
+    status = service.status()
+    assert status["processed_results"] == 1
+    assert status["last_processed_at"] is not None
+    db.close()
+
+
+def test_scan_existing_recurses_and_orders_by_mtime(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    nested = settings.watch_dir / "20261215" / "session"
+    nested.mkdir(parents=True)
+    old = settings.watch_dir / "CH1_old.tdms"
+    new = nested / "CH2_new.tdms"
+    old.write_bytes(b"1")
+    new.write_bytes(b"2")
+    old_time = time.time() - 100
+    os.utime(old, (old_time, old_time))
+
+    assert service.scan_existing() == 2
+    queued = []
+    while not service._queue.empty():
+        queued.append(service._queue.get_nowait())
+    assert [path.name for path in queued] == ["CH1_old.tdms", "CH2_new.tdms"]
+    assert service.status()["last_scan_found"] == 2
+    assert service.status()["last_scan_enqueued"] == 2
+    service.stop()
+    db.close()
+
+
+def test_watcher_is_recursive(tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+
+    class FakeObserver:
+        def __init__(self):
+            self.schedule_args = None
+            self.started = False
+
+        def schedule(self, handler, path, recursive=False):
+            self.schedule_args = (path, recursive)
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+    monkeypatch.setattr("watchdog.observers.Observer", FakeObserver)
+    service._start_watcher()
+    assert service._observer.started is True
+    assert service._observer.schedule_args == (str(settings.watch_dir), True)
+    service.stop()
+    db.close()
+
+
+def test_queue_overflow_is_logged_and_retried(tmp_path: Path, caplog) -> None:
+    settings = _settings(tmp_path)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db, queue_size=1)
+    first = settings.watch_dir / "CH1_a.tdms"
+    second = settings.watch_dir / "CH1_b.tdms"
+    first.write_bytes(b"1")
+    second.write_bytes(b"2")
+
+    with caplog.at_level("ERROR", logger="app.services.processing_service"):
+        assert service._enqueue(first) is True
+        assert service._enqueue(second) is False
+    assert "queue overflow" in caplog.text
+    assert second not in service._known_files
+    events = service.repo.list_system_events(limit=5)
+    assert any(item["code"] == "queue_overflow" for item in events)
+
+    service._queue.get_nowait()  # worker would have consumed the first path
+    assert service._enqueue(second) is True
+    assert second in service._known_files
+    service.stop()
     db.close()

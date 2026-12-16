@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -79,5 +80,13 @@ def test_api_latest_history_and_health(tmp_path: Path) -> None:
         assert client.get("/api/v1/retention/status").json()["mode"] == "debug"
         assert client.post("/api/v1/retention/preview").json()["deleted"] == 0
         stopped = client.post("/api/v1/monitor/stop").json()
-        assert "metrics:CH1" in stopped["export"]
-        assert Path(stopped["export"]["metrics:CH1"]).is_file()
+        assert stopped["status"] == "stopped"
+        job = stopped["export_job"]
+        assert job is not None
+        deadline = time.monotonic() + 10
+        while job.get("state") == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            job = client.get("/api/v1/export/status").json()["job"]
+        assert job["state"] == "done"
+        assert "metrics:CH1" in job["result"]
+        assert Path(job["result"]["metrics:CH1"]).is_file()

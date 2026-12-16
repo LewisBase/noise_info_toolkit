@@ -200,7 +200,7 @@ NIT_AUTO_EXPORT_ON_STOP=true
 
 | 配置 | 说明 |
 |---|---|
-| `NIT_WATCH_DIR` | 默认监控目录；启动 API 时使用（推荐正斜杠，如 `D:/NoiseData`） |
+| `NIT_WATCH_DIR` | 默认监控目录；页面选择的目录会持久化到数据库，重启后自动恢复（推荐正斜杠，如 `D:/NoiseData`） |
 | `NIT_DB_PATH` | SQLite 路径 |
 | `NIT_EVENT_DIR` | 事件音频目录 |
 | `NIT_EXPORT_DIR` | 自动导出目录 |
@@ -211,7 +211,8 @@ NIT_AUTO_EXPORT_ON_STOP=true
 | `NIT_ADMIN_API_KEY` | 留存、管理操作 |
 | `NIT_RETENTION_MODE` | `debug` 不删除；`production` 才可能移动源文件 |
 | `NIT_RETENTION_DRY_RUN` | production 下先 true 预览 |
-| `NIT_AUTO_EXPORT_ON_STOP` | 停止监测自动导出 CSV |
+| `NIT_AUTO_EXPORT_ON_STOP` | 停止监测后在后台导出 CSV（不阻塞停止请求） |
+| `NIT_RESCAN_INTERVAL_S` | 即使 watchdog 正常也定期重扫的间隔（秒），默认 300；用于补漏和重试队列溢出文件 |
 | `NIT_BACKEND_URL` | Streamlit 访问的后端地址 |
 | `NIT_CORS_ORIGINS` | SSE 允许的浏览器来源，默认 `["http://127.0.0.1:8501","http://localhost:8501"]`；LAN 访问需加对应 origin |
 | `NIT_TDMS_FALLBACK_FS` | TDMS 缺少 `wf_increment`/`SampleRate` 时的采样率，默认 48000；必须与录音软件一致 |
@@ -221,7 +222,7 @@ NIT_AUTO_EXPORT_ON_STOP=true
 1. `NIT_ALLOWED_WATCH_ROOTS` 是 **JSON 数组**；推荐使用正斜杠，如 `["D:/NoiseData"]`；如果使用反斜杠，要写成 `\\\\`；
 2. 修改 `.env` 后需要重启后端（NSSM 服务或前台进程）；
 3. Streamlit **不会自动读取 `.env`**，API Key/后端地址在页面侧边栏输入，或启动前设置环境变量；
-4. `NIT_WATCH_DIR` 是启动默认值；页面“开始监测”切换的目录只对当前运行生效，重启后回到 `.env`。
+4. `NIT_WATCH_DIR` 是首次启动默认值；页面“开始监测”选择的目录会写入数据库，重启后自动恢复。若该目录不存在或不在 `NIT_ALLOWED_WATCH_ROOTS` 内，则回退到 `.env` 中的默认值。
 
 ---
 
@@ -343,7 +344,7 @@ http://127.0.0.1:8000/health/ready
 
 ### 8.4 停止服务与自动导出的区别
 
-- 在 **Web 页面点击“停止监测”**：会停止 worker、flush 事件，并自动导出 CSV；
+- 在 **Web 页面点击“停止监测”**：会停止 worker、flush 事件，并**在后台**自动导出 CSV；停止请求会立即返回，不再被大导出阻塞；
 - 直接 `Stop-Service NoiseBackend`：属于进程级停止，不保证走 API 的停止/导出逻辑；
 - 现场建议：先页面“停止监测”，确认导出完成，再停服务。
 
@@ -472,13 +473,15 @@ C:\NoiseToolkit\
 
 ### 12.2 停止监测自动导出
 
-页面“停止监测”后自动生成：
+页面“停止监测”后自动在后台生成（界面会显示“正在后台导出”或“最近导出”路径）：
 
 ```text
 exports\file_results_YYYYmmdd_HHMMSS.csv
 exports\results_YYYYmmdd_HHMMSS.csv
 exports\events_YYYYmmdd_HHMMSS.csv
 ```
+
+导出采用逐行流式写入，按通道拆分文件（如 `results_CH1_...csv`、`results_CH2_...csv`），不再一次性把最多 20 万条记录全部装入内存。需要确认状态时可调用 `GET /api/v1/export/status`。
 
 含义：
 

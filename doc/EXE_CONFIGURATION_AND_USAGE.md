@@ -135,12 +135,14 @@ NIT_ANALYSIS_STEP_S=1
 NIT_PERSIST_WINDOW_S=10
 NIT_BAND_ORDER=4
 NIT_STABLE_SECONDS=2
+NIT_RESCAN_INTERVAL_S=300
 NIT_TDMS_FALLBACK_FS=48000
 ```
 
 - 10 s 读取窗口；
 - 1 s 分析步长；
 - 10 s 入库；
+- 即使 watchdog 正常也会每 300 s 做一次兜底全量扫描，补漏并重试队列溢出文件；
 - 48 kHz 仅用于 TDMS 缺失采样率时；
 - 必须与录音设备一致。
 
@@ -174,7 +176,7 @@ NIT_AUTO_EXPORT_ON_STOP=true
 - `debug`：不删除任何音频；
 - `production`：才可能执行留存策略；
 - 第一次 production 必须 `DRY_RUN=true`；
-- 停止监测自动导出 CSV。
+- 停止监测后在后台自动导出 CSV，不阻塞停止请求。
 
 ---
 
@@ -310,7 +312,7 @@ SSE 只推送**本次监测运行**的窗口。
 - 停止 watcher/worker；
 - 关闭运行中会话；
 - flush 事件音频；
-- 自动导出 CSV。
+- 在后台自动导出 CSV（页面显示后台导出状态，可继续操作）。
 
 ### 6.3 校准
 

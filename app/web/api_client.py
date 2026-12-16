@@ -71,6 +71,9 @@ class ApiClient:
     def export_results(self) -> dict:
         return self._request("POST", "/api/v1/export")
 
+    def export_status(self) -> dict:
+        return self._get("/api/v1/export/status")
+
     def list_dirs(self, path: str | None = None) -> dict:
         params = {"path": path} if path else {}
         return self._get("/api/v1/fs/dirs", **params)

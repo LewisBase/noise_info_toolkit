@@ -333,51 +333,53 @@ class Repository:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         paths: dict[str, str] = {}
         with self.db.session_scope() as db:
-            rows = db.execute(
+            def stream_rows(file_kind: str, key_kind: str, mapper,
+                            statement, json_keys: tuple[str, ...]) -> None:
+                """Stream rows into per-channel files one row at a time."""
+                writers: dict[str, tuple] = {}
+                try:
+                    # yield_per avoids loading the whole (up to 200k-row)
+                    # history into Python memory before the first CSV write.
+                    rows = db.execute(
+                        statement.execution_options(yield_per=1000)
+                    ).scalars()
+                    for row in rows:
+                        item = mapper(row)
+                        channel = str(item.get("channel") or "unknown")
+                        entry = writers.get(channel)
+                        if entry is None:
+                            name = self._safe_channel_name(channel)
+                            path = export_dir / f"{file_kind}_{name}_{stamp}.csv"
+                            handle = path.open(
+                                "w", encoding="utf-8-sig", newline="")
+                            writer = csv.DictWriter(
+                                handle, fieldnames=list(item.keys()))
+                            writer.writeheader()
+                            writers[channel] = (handle, writer)
+                            paths[f"{key_kind}:{channel}"] = str(path)
+                            entry = writers[channel]
+                        clean = dict(item)
+                        for key in json_keys:
+                            clean[key] = json.dumps(clean.get(key),
+                                                    ensure_ascii=False)
+                        entry[1].writerow(clean)
+                finally:
+                    for handle, _ in writers.values():
+                        handle.close()
+
+            stream_rows(
+                "results", "metrics", self._metric_dict,
                 select(TimeHistoryRow).order_by(
-                    TimeHistoryRow.timestamp_utc.asc()).limit(limit)
-            ).scalars().all()
-            metrics = [self._metric_dict(row) for row in rows]
-            event_rows = db.execute(
-                select(EventRow).order_by(EventRow.start_time_utc.asc())
-            ).scalars().all()
-            events = [self._event_dict(row) for row in event_rows]
-            file_rows = db.execute(
-                select(FileResultRow).order_by(FileResultRow.created_at.asc())
-            ).scalars().all()
-            files = [self._file_result_dict(row) for row in file_rows]
-
-        def by_channel(items: list[dict]) -> dict[str, list[dict]]:
-            grouped: dict[str, list[dict]] = {}
-            for item in items:
-                grouped.setdefault(str(item.get("channel") or "unknown"),
-                                   []).append(item)
-            return grouped
-
-        def write(file_kind: str, key_kind: str, channel: str,
-                  channel_rows: list[dict], json_keys: tuple[str, ...]) -> None:
-            name = self._safe_channel_name(channel)
-            path = export_dir / f"{file_kind}_{name}_{stamp}.csv"
-            with path.open("w", encoding="utf-8-sig", newline="") as handle:
-                fieldnames = list(channel_rows[0].keys())
-                writer = csv.DictWriter(handle, fieldnames=fieldnames)
-                writer.writeheader()
-                for row in channel_rows:
-                    clean = dict(row)
-                    for key in json_keys:
-                        clean[key] = json.dumps(clean.get(key),
-                                                ensure_ascii=False)
-                    writer.writerow(clean)
-            paths[f"{key_kind}:{channel}"] = str(path)
-
-        for channel, channel_rows in by_channel(metrics).items():
-            write("results", "metrics", channel, channel_rows,
-                  ("freq_spl", "freq_moments"))
-        for channel, channel_rows in by_channel(files).items():
-            write("file_results", "file_results", channel, channel_rows, ())
-        for channel, channel_rows in by_channel(events).items():
-            write("events", "events", channel, channel_rows,
-                  ("trigger_flags",))
+                    TimeHistoryRow.timestamp_utc.asc()).limit(limit),
+                ("freq_spl", "freq_moments"))
+            stream_rows(
+                "file_results", "file_results", self._file_result_dict,
+                select(FileResultRow).order_by(FileResultRow.created_at.asc()),
+                ())
+            stream_rows(
+                "events", "events", self._event_dict,
+                select(EventRow).order_by(EventRow.start_time_utc.asc()),
+                ("trigger_flags",))
         return paths
 
     # ---------------- file results ----------------

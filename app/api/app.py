@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -21,9 +22,31 @@ from app.domain.calibration import Calibration
 from app.io.tdms_source import TdmsChannelSource
 from app.dsp.event_detector import EventConfig
 from app.services.event_bus import EventBus
+from app.services.export_manager import ExportManager
 from app.services.processing_service import ProcessingService
 from app.services.retention import RetentionPolicy, RetentionService
 from app.storage import Database, Repository
+
+logger = logging.getLogger(__name__)
+
+
+def _restore_watch_dir(repo: Repository, settings: Settings) -> None:
+    """Restore the last directory chosen from the UI across backend restarts."""
+    saved = repo.get_app_config("watch_dir") or {}
+    raw = saved.get("path")
+    if not raw:
+        return
+    candidate = Path(str(raw)).expanduser().resolve()
+    if not settings.is_allowed_directory(candidate):
+        logger.warning("saved watch_dir is outside allowed roots; ignoring %s",
+                       candidate)
+        return
+    if not candidate.is_dir():
+        logger.warning("saved watch_dir no longer exists; ignoring %s",
+                       candidate)
+        return
+    settings.watch_dir = candidate
+    logger.info("restored watch_dir=%s", candidate)
 
 
 class CalibrationCreate(BaseModel):
@@ -89,8 +112,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     configure_logging(settings.log_dir)
     db = Database(settings.db_path)
     repo = Repository(db)
+    _restore_watch_dir(repo, settings)
     event_bus = EventBus()
     service = ProcessingService(settings, db, event_bus=event_bus)
+    export_manager = ExportManager(repo, settings)
 
     def require_role(minimum: str):
         ranks = {"operator": 1, "calibrator": 2, "admin": 3}
@@ -133,6 +158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.service = service
     app.state.bus = event_bus
+    app.state.export_manager = export_manager
 
     def get_repo() -> Repository:
         return repo
@@ -189,6 +215,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         replacement = ProcessingService(settings, db, event_bus=event_bus)
         replacement.start()
         app.state.service = replacement
+        try:
+            repo.set_app_config("watch_dir", {"path": str(directory)})
+        except Exception:
+            logger.exception("failed to persist watch_dir=%s", directory)
         return {
             "status": "started",
             "watch_directory": str(directory),
@@ -200,16 +230,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def monitor_stop(_: None = Depends(require_operator)):
         app.state.service.stop(timeout=30)
         closed = repo.close_running_sessions()
-        exported = (repo.export_results_csv(settings.export_dir)
-                    if settings.auto_export_on_stop else {})
+        export_job = (app.state.export_manager.start()
+                      if settings.auto_export_on_stop else None)
         return {"status": "stopped",
                 "closed_sessions": closed,
                 "processing": app.state.service.status(),
-                "export": exported}
+                "export": {},
+                "export_job": export_job}
 
     @app.post("/api/v1/export")
     def export_results(_: None = Depends(require_operator)):
-        return {"export": repo.export_results_csv(settings.export_dir)}
+        return {"export": {},
+                "export_job": app.state.export_manager.start()}
+
+    @app.get("/api/v1/export/status")
+    def export_status(_: None = Depends(require_operator)):
+        return {"job": app.state.export_manager.snapshot()}
 
     @app.get("/api/v1/fs/dirs")
     def list_directories(path: Optional[str] = None,

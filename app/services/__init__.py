@@ -2,6 +2,7 @@
 """Application services: event audio, anomalies, retention and pipeline."""
 from .event_audio import EventAudioCapture, EventClip
 from .anomalies import AnomalyService, SystemEvent
+from .export_manager import ExportManager
 from .retention import (
     AuditEntry,
     RetentionPolicy,
@@ -22,6 +23,7 @@ __all__ = [
     "EventClip",
     "AnomalyService",
     "SystemEvent",
+    "ExportManager",
     "AuditEntry",
     "RetentionPolicy",
     "RetentionReport",

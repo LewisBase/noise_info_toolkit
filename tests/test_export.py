@@ -2,7 +2,9 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.config import Settings
 from app.domain.metrics import Metrics
+from app.services.export_manager import ExportManager
 from app.storage import Database, Repository
 
 
@@ -66,4 +68,27 @@ def test_export_empty_returns_no_files(tmp_path: Path) -> None:
     db = Database(tmp_path / "noise.db")
     paths = Repository(db).export_results_csv(tmp_path / "exports")
     assert paths == {}
+    db.close()
+
+
+def test_export_manager_runs_in_background(tmp_path: Path) -> None:
+    settings = Settings(
+        watch_dir=tmp_path / "audio", db_path=tmp_path / "noise.db",
+        log_dir=tmp_path / "log", event_dir=tmp_path / "events",
+        temp_dir=tmp_path / "temp", trash_dir=tmp_path / "trash",
+        export_dir=tmp_path / "exports", retention_mode="debug",
+    )
+    db = Database(settings.db_path)
+    repo = Repository(db)
+    session = repo.create_session("CH1")
+    _add_window(repo, session, "CH1", tmp_path, "CH1_001.tdms", 94.0)
+    manager = ExportManager(repo, settings)
+
+    started = manager.start()
+    assert started["state"] in ("running", "done")
+    snapshot = manager.wait(timeout=10)
+    assert snapshot["state"] == "done"
+    assert "metrics:CH1" in snapshot["result"]
+    assert Path(snapshot["result"]["metrics:CH1"]).is_file()
+    assert manager.snapshot()["state"] == "done"
     db.close()

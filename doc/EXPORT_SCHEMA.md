@@ -1,12 +1,14 @@
 # 导出 CSV 字段说明
 
-停止监测后会在 `exports/` 生成三张表：
+停止监测后会在后台向 `exports/` 生成三张表（按通道拆分文件）：
 
 ```text
-results_YYYYmmdd_HHMMSS.csv
-file_results_YYYYmmdd_HHMMSS.csv
-events_YYYYmmdd_HHMMSS.csv
+results_<channel>_YYYYmmdd_HHMMSS.csv
+file_results_<channel>_YYYYmmdd_HHMMSS.csv
+events_<channel>_YYYYmmdd_HHMMSS.csv
 ```
+
+导出在后台线程执行，停止请求不会等待导出完成；可用 `GET /api/v1/export/status` 查看进度和结果路径。导出采用逐行流式写入，避免大数据库导出时占用过多内存。
 
 ---
 

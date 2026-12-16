@@ -36,6 +36,16 @@ def _set_monitor_dir(path: str) -> None:
     st.session_state["monitor_dir_input"] = path
 
 
+def _local_time(value: str | None) -> str:
+    if not value:
+        return "尚无"
+    try:
+        return datetime.fromisoformat(value).astimezone(TZ).strftime(
+            "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def _frame(rows: list[dict]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
@@ -177,6 +187,10 @@ def render_sidebar(client: ApiClient, channels: list[str]
     except Exception as exc:
         st.sidebar.warning(f"监控配置不可用：{exc}")
         monitor = {}
+    try:
+        export_job = client.export_status().get("job") or {}
+    except Exception:
+        export_job = {}
     current_dir = monitor.get("watch_directory", "")
     st.session_state.setdefault("monitor_dir_input", current_dir)
 
@@ -220,41 +234,44 @@ def render_sidebar(client: ApiClient, channels: list[str]
             st.sidebar.error(f"启动失败：{exc}")
     if stop:
         try:
-            result = client.stop_monitor()
-            paths = result.get("export", {})
-            if paths:
-                st.session_state["last_export"] = paths
-                st.sidebar.success("监测已停止，结果已自动导出")
-            else:
-                st.sidebar.warning("监测已停止，但没有可导出的结果")
+            client.stop_monitor()
             st.rerun()
         except Exception as exc:
             st.sidebar.error(f"停止失败：{exc}")
-
-    last_export = st.session_state.get("last_export")
-    if last_export:
-        st.sidebar.caption("最近导出：")
-        for kind, path in last_export.items():
-            st.sidebar.code(path, language=None)
 
     processing = monitor.get("processing", {})
     if processing.get("running"):
         st.sidebar.success("🟢 监测运行中")
         st.sidebar.caption(
             f"目录：{processing.get('watch_dir', current_dir)}\n"
-            f"实时监听：{'是' if processing.get('watching') else '否（仅扫描）'}")
+            f"实时监听：{'是' if processing.get('watching') else '否（仅扫描）'}\n"
+            f"队列：{processing.get('queue_depth', 0)}\n"
+            f"最近处理：{_local_time(processing.get('last_processed_at'))}")
     else:
         st.sidebar.info("⚪ 监测未启动")
+        if processing.get("last_processed_at"):
+            st.sidebar.caption(
+                f"最近处理：{_local_time(processing.get('last_processed_at'))}\n"
+                f"最后文件：{processing.get('last_processed_file') or '—'}")
+
+    export_state = export_job.get("state")
+    if export_state == "running":
+        st.sidebar.info("📤 结果正在后台导出…")
+    elif export_state == "done":
+        paths = export_job.get("result") or {}
+        if paths:
+            st.sidebar.caption("最近导出：")
+            for kind, path in paths.items():
+                st.sidebar.code(path, language=None)
+        else:
+            st.sidebar.caption("最近一次导出没有可导出的数据")
+    elif export_state == "failed":
+        st.sidebar.error(f"导出失败：{export_job.get('error')}")
 
     if st.sidebar.button("📤 导出全部结果", width="stretch"):
         try:
-            result = client.export_results()
-            paths = result.get("export", {})
-            if paths:
-                st.session_state["last_export"] = paths
-                st.sidebar.success("已导出")
-            else:
-                st.sidebar.warning("暂无可导出的结果")
+            client.export_results()
+            st.rerun()
         except Exception as exc:
             st.sidebar.error(f"导出失败：{exc}")
 

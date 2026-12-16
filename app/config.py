@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     persist_window_s: float = 10.0
     band_order: int = 4
     stable_seconds: float = 2.0
+    # Periodic full rescan even while watchdog is healthy.  This catches files
+    # missed by watcher backends and retries entries dropped by a full queue.
+    rescan_interval_s: float = 300.0
     tdms_fallback_fs: int = 48000
     max_file_bytes: int = 20 * 1024 ** 3
     allowed_watch_roots: list[Path] = Field(default_factory=list)
@@ -77,6 +80,8 @@ class Settings(BaseSettings):
             raise ValueError("event pre/post must be >= 0")
         if self.event_max_s < self.event_pre_s + self.event_post_s:
             raise ValueError("event_max_s must be >= event_pre_s + event_post_s")
+        if self.rescan_interval_s <= 0:
+            raise ValueError("rescan_interval_s must be > 0")
         # Relative .env paths must not depend on the service working directory.
         for field_name in ("watch_dir", "db_path", "log_dir", "event_dir",
                            "temp_dir", "trash_dir", "export_dir"):
