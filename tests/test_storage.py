@@ -131,3 +131,20 @@ def test_one_running_session_per_channel(tmp_path: Path) -> None:
     assert sessions[first]["state"] == "stopped"
     assert sessions[second]["state"] == "running"
     db.close()
+
+
+def test_requeued_job_clears_finished_at(tmp_path: Path) -> None:
+    db = Database(tmp_path / "noise.db")
+    repo = Repository(db)
+    source = tmp_path / "CH1_retry.tdms"
+    source.write_bytes(b"x")
+    stat = source.stat()
+    job = repo.get_or_create_job(
+        file_path=str(source), channel="CH1",
+        file_size=stat.st_size, file_mtime_ns=stat.st_mtime_ns)
+    repo.mark_job(job["id"], "quarantined", "calibration required")
+    assert repo.list_jobs(status="quarantined")[0]["finished_at"] is not None
+    repo.mark_job(job["id"], "running")
+    running = repo.list_jobs(status="running")[0]
+    assert running["finished_at"] is None
+    db.close()

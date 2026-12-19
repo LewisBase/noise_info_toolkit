@@ -57,3 +57,13 @@ def test_invalid_rescan_interval_rejected(tmp_path: Path) -> None:
 def test_invalid_kurtosis_lambda_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         _settings(tmp_path, kurtosis_lambda=-0.1)
+
+
+def test_invalid_max_file_bytes_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _settings(tmp_path, max_file_bytes=0)
+
+
+def test_invalid_event_retention_days_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _settings(tmp_path, event_retention_days=-1)

@@ -287,6 +287,10 @@ def validate_values(values: dict[str, Any]) -> list[str]:
         errors.append("倍频程滤波器阶数必须 >= 1")
     if values.get("kurtosis_lambda", 0) < 0:
         errors.append("峰度校正系数 λ 不能为负数")
+    for key, label in (("delete_source_after_days", "原始音频保留天数"),
+                       ("event_retention_days", "事件音频保留天数")):
+        if values.get(key, 0) < 0:
+            errors.append(f"{label}不能为负数")
     if values.get("max_file_bytes", 0) <= 0:
         errors.append("最大文件字节数必须大于 0")
     if not values.get("timezone"):

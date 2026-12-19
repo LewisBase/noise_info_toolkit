@@ -65,8 +65,9 @@ def _cumulative_dose_frame(frame: pd.DataFrame,
 
 def _cumulative_value(frame: pd.DataFrame, field: str):
     cumulative = "cumulative_" + field
-    if cumulative in frame.columns and frame[cumulative].notna().any():
-        return frame[cumulative].dropna().iloc[-1]
+    if cumulative in frame.columns:
+        values = frame[cumulative].dropna()
+        return values.iloc[-1] if not values.empty else None
     if field in frame.columns:
         return frame[field].fillna(0.0).sum()
     return None
@@ -655,14 +656,15 @@ def render_history(client: ApiClient, channel: str,
         f"共 {total} 条；第 {page}/{pages} 页；时间按 {TZ} 显示；"
         f"聚合={'分钟' if aggregate == 'minute' else '10 s'}{lambda_text}")
     if has_adjusted:
-        c = st.columns(5)
+        c = st.columns(6)
         c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
         c[1].metric("平均 LAeq（校正）",
                     fmt(energy_mean(frame["laeq_adjusted"])))
         c[2].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-        c[3].metric("NIOSH 累计",
+        c[3].metric("最大 LCpeak", fmt(frame["lcpeak"].max() if "lcpeak" in frame else None))
+        c[4].metric("NIOSH 累计",
                     fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
-        c[4].metric("NIOSH 累计（校正）",
+        c[5].metric("NIOSH 累计（校正）",
                     fmt(_cumulative_value(frame, "dose_niosh_adjusted"), "%", 3))
     else:
         c = st.columns(4)
@@ -889,7 +891,7 @@ def render_sessions(client: ApiClient, channel: str) -> None:
             "laeq_adjusted" in frame.columns
             and frame["laeq_adjusted"].notna().any())
         if has_adjusted:
-            c = st.columns(5)
+            c = st.columns(6)
             c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
             c[1].metric("平均 LAeq（校正）",
                         fmt(energy_mean(frame["laeq_adjusted"])))
@@ -899,6 +901,7 @@ def render_sessions(client: ApiClient, channel: str) -> None:
             c[4].metric("NIOSH 累计（校正）",
                         fmt(_cumulative_value(frame, "dose_niosh_adjusted"),
                             "%", 3))
+            c[5].metric("分钟记录", f"{len(frame)}")
         else:
             c = st.columns(4)
             c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))

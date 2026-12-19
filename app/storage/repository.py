@@ -283,7 +283,10 @@ class Repository:
             row.last_error = error
             if status == "running":
                 row.started_at = now
+                row.finished_at = None
                 row.attempts = int(row.attempts or 0) + 1
+            elif status == "pending":
+                row.finished_at = None
             if status in ("done", "failed", "quarantined"):
                 row.finished_at = now
             if status == "failed":
@@ -888,10 +891,10 @@ class Repository:
                 bucket["n_samples"],
                 bucket["moments"]["s1"], bucket["moments"]["s2"],
                 bucket["moments"]["s3"], bucket["moments"]["s4"])
-            adjusted, adjustment, applied = adjust_laeq(
-                item.get("laeq"), beta, kurtosis_lambda)
             item["beta_kurtosis"] = beta
             item["kurtosis_total"] = beta
+            adjusted, adjustment, applied = adjust_laeq(
+                item.get("laeq"), beta, kurtosis_lambda)
             item["laeq_adjusted"] = adjusted
             item["kurtosis_adjustment_db"] = adjustment
             item["kurtosis_adjustment_applied"] = applied
@@ -908,7 +911,8 @@ class Repository:
             output.append(item)
 
         cumulative = {field: 0.0 for field in _DOSE_FIELDS}
-        cumulative_adjusted = {field: 0.0 for field in _ADJUSTED_DOSE_FIELDS}
+        cumulative_adjusted: dict[str, float | None] = {
+            field: None for field in _ADJUSTED_DOSE_FIELDS}
         for item in output:
             for field in _DOSE_FIELDS:
                 value = item.get(field)
@@ -918,6 +922,8 @@ class Repository:
             for field in _ADJUSTED_DOSE_FIELDS:
                 value = item.get(field)
                 if value is not None:
+                    if cumulative_adjusted[field] is None:
+                        cumulative_adjusted[field] = 0.0
                     cumulative_adjusted[field] += float(value)
                 item["cumulative_" + field] = cumulative_adjusted[field]
         return output

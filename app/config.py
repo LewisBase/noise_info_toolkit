@@ -86,6 +86,12 @@ class Settings(BaseSettings):
             raise ValueError("rescan_interval_s must be > 0")
         if self.kurtosis_lambda < 0:
             raise ValueError("kurtosis_lambda must be >= 0")
+        if self.max_file_bytes <= 0:
+            raise ValueError("max_file_bytes must be > 0")
+        if self.delete_source_after_days < 0:
+            raise ValueError("delete_source_after_days must be >= 0")
+        if self.event_retention_days < 0:
+            raise ValueError("event_retention_days must be >= 0")
         # Relative .env paths must not depend on the service working directory.
         for field_name in ("watch_dir", "db_path", "log_dir", "event_dir",
                            "temp_dir", "trash_dir", "export_dir"):

@@ -247,7 +247,7 @@ CH2_20261205_152251.tdms   ← 内部 Microphone
 - 启动器补充了 `NIT_RESCAN_INTERVAL_S` 的必填/必须大于 0 校验；
 - 处理服务测试的 `nptdms` 改为按测试延迟导入，缺少 TDMS 依赖时队列/监听测试仍会运行。
 
-当前完整测试：`124 passed, 6 skipped`（6 个跳过均为当前环境缺少 `nptdms` 的 TDMS 测试）。
+v2.0.0-field 发布时完整测试：`124 passed, 6 skipped`（6 个跳过均为当前环境缺少 `nptdms` 的 TDMS 测试）。
 
 此前列出的配置缺口现已落实：
 
@@ -269,3 +269,15 @@ CH2_20261205_152251.tdms   ← 内部 Microphone
   查询范围内未校正与校正后的累计剂量；
 - 历史页和会话页显示校正 LAeq 与校正后累计剂量；
 - 详细公式、字段和适用限制见 [`KURTOSIS_ADJUSTMENT.md`](KURTOSIS_ADJUSTMENT.md)。
+
+
+## 2026-12-20 发布后复查
+
+对 `v2.0.0-field` 之后的代码再次做了针对性复查，修复了以下回归/一致性问题：
+
+- 历史页/会话页加入校正指标后丢失了部分原有指标列（历史页最大 LCpeak、会话页分钟记录数），已恢复；
+- 未校准模式保留相对 LAeq 的峰度校正值，但不输出校正剂量和累计剂量；UI 不再把缺失的累计校正剂量显示成 `0.000%`；
+- 处理任务重新进入 running 时清除旧的 `finished_at`，避免隔离文件重试期间显示旧完成时间；
+- `NIT_MAX_FILE_BYTES`、`NIT_DELETE_SOURCE_AFTER_DAYS`、`NIT_EVENT_RETENTION_DAYS` 加入后端配置校验，Windows 启动器同步补充留存天数校验。
+
+当前完整测试：`128 passed, 6 skipped`（6 个跳过为当前环境缺少 `nptdms` 的 TDMS 测试）。

@@ -61,5 +61,6 @@ def test_uncalibrated_data_suppresses_adjusted_dose():
     }
     item = Repository.aggregate_minutes([row])[0]
     assert item["laeq_adjusted"] is not None
+    assert item["kurtosis_adjustment_db"] is not None
     assert item["dose_niosh_adjusted"] is None
-    assert item["cumulative_dose_niosh_adjusted"] == 0.0
+    assert item["cumulative_dose_niosh_adjusted"] is None
