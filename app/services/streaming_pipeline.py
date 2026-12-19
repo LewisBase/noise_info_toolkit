@@ -31,6 +31,7 @@ class PipelineConfig:
     event_post_s: float = 10.0
     event_max_s: float = 60.0
     event_min_gap_s: float = 2.0
+    event_audio_subtype: str = "FLOAT"
     event_dir: Path = Path("audio_events")
     event_config: EventConfig = field(default_factory=EventConfig)
 
@@ -89,6 +90,7 @@ def process_tdms_file(path: str | Path,
             post_s=config.event_post_s,
             max_s=config.event_max_s,
             min_gap_s=config.event_min_gap_s,
+            subtype=config.event_audio_subtype,
             calibrated=calibration.calibrated,
             level_unit="dB SPL" if calibration.calibrated else "dBFS",
         )

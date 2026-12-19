@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -90,3 +90,29 @@ def test_api_latest_history_and_health(tmp_path: Path) -> None:
         assert job["state"] == "done"
         assert "metrics:CH1" in job["result"]
         assert Path(job["result"]["metrics:CH1"]).is_file()
+
+
+def test_history_minute_aggregation_streams_beyond_10k_rows(
+        tmp_path: Path, monkeypatch) -> None:
+    app = create_app(_settings(tmp_path))
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = [{
+        "timestamp_utc": (start + timedelta(minutes=index)).isoformat(),
+        "duration_s": 10.0,
+        "laeq": 90.0,
+    } for index in range(10001)]
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.repo, "iter_time_history",
+                            lambda *args, **kwargs: iter(rows))
+        response = client.get("/api/v1/metrics/history", params={
+            "channel": "CH1", "aggregate": "minute",
+            "start": start.isoformat(),
+            "end": (start + timedelta(minutes=10001)).isoformat(),
+            "limit": 50, "offset": 0,
+        })
+        payload = response.json()
+        assert response.status_code == 200
+        assert payload["total"] == 10001
+        assert payload["count"] == 50
+        assert payload["items"][0]["timestamp_utc"].startswith(
+            "2026-01-01T00:00:00")

@@ -89,6 +89,25 @@ def test_filename_channel_prefix_is_used_for_field_files() -> None:
     assert filename_channel("/data/Microphone_001.tdms") is None
 
 
+def test_invalid_tdms_closes_handle(tmp_path: Path) -> None:
+    class BrokenTdms:
+        def __init__(self):
+            self.closed = False
+
+        def groups(self):
+            raise ValueError("bad tdms")
+
+        def close(self):
+            self.closed = True
+
+    path = tmp_path / "bad.tdms"
+    path.write_bytes(b"tdms")
+    tdms = BrokenTdms()
+    with pytest.raises(ValueError, match="bad tdms"):
+        TdmsChannelSource(path, tdms_file=tdms)
+    assert tdms.closed is True
+
+
 def test_channel_plan_uses_filename_when_internal_name_is_shared(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(

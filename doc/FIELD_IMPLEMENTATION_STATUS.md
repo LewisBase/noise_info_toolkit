@@ -231,3 +231,27 @@ CH2_20261205_152251.tdms   ← 内部 Microphone
 - 自噪尚未判定；哪支“更准”仍需 94 dB 校准 + 参考声级计；CH2 的 HF/脉冲问题不是麦克风，换麦不会解决。
 
 详见 [`ch1_ch2_analysis_20261216/`](ch1_ch2_analysis_20261216/)（技术报告 + 目录索引）。
+
+## 2026-12-19 运行稳定性复查
+
+针对现场反馈和代码审计又修复了一批残留问题：
+
+- 停止监测时，等待文件稳定的 worker 现在会响应 `_stop` 并及时退出，不再在停止后继续处理队列中的文件；
+- `/api/v1/metrics/history?aggregate=minute` 改为流式读取并增量聚合，移除了只取前 10000 条原始记录的隐性上限；
+- SSE 初始快照改为取最新 `limit` 条后按时间升序推送，不再推送最早的 500 条；
+- 事件音频查询改为按 `event_id` 直接查库，不再受“最近 5000 条事件”限制；
+- 同一 `file_result_id` 的同一时间窗重试时改为更新原记录；启动时清理旧版本留下的重复时间窗，并补充 `(file_result_id, timestamp_utc)` 索引；
+- `NIT_EVENT_AUDIO_SUBTYPE` 现在真正传入事件音频写入；
+- `post_s=0` 时事件音频在触发窗口立即收尾；触及 `event_max_s` 截断时同步修正 `audio_start_utc/pre_s/post_s`；
+- TDMS 文件初始化失败时关闭已打开的文件句柄；
+- 启动器补充了 `NIT_RESCAN_INTERVAL_S` 的必填/必须大于 0 校验；
+- 处理服务测试的 `nptdms` 改为按测试延迟导入，缺少 TDMS 依赖时队列/监听测试仍会运行。
+
+当前完整测试：`110 passed, 6 skipped`（6 个跳过均为当前环境缺少 `nptdms` 的 TDMS 测试）。
+
+仍需后续确认/实现的配置项（目前未实际生效）：
+
+- `NIT_REQUIRE_CALIBRATION`：当前不会阻止未校准数据继续入库；
+- `NIT_MAX_FILE_BYTES`：当前没有文件大小拦截；
+- `NIT_EVENT_RETENTION_DAYS`：当前留存服务只处理源音频，不会清理过期事件音频；
+- `history_step_s`：当前只影响事件检测历史缓存长度，实际时间分辨率仍由分析步长决定。

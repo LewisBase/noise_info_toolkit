@@ -9,7 +9,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from sqlalchemy import func, select
 
@@ -586,6 +586,22 @@ class Repository:
             calibrated=metrics.calibrated, level_unit=metrics.level_unit,
         )
         with self.db.session_scope() as db:
+            if file_result_id is not None:
+                # A failed file is retried with the same file_result_id.  Update
+                # its existing window instead of appending a duplicate row.
+                existing = db.execute(
+                    select(TimeHistoryRow).where(
+                        TimeHistoryRow.file_result_id == file_result_id,
+                        TimeHistoryRow.timestamp_utc == metrics.timestamp_utc,
+                    )
+                ).scalars().first()
+                if existing is not None:
+                    for column in TimeHistoryRow.__table__.columns:
+                        if column.name != "id":
+                            setattr(existing, column.name,
+                                    getattr(row, column.name))
+                    db.flush()
+                    return int(existing.id)
             db.add(row)
             db.flush()
             return int(row.id)
@@ -636,6 +652,51 @@ class Repository:
             ).scalars().all()
             return self._dedupe_metrics([self._metric_dict(r) for r in rows])
 
+    def iter_time_history(self, channel: str,
+                          start: datetime | None = None,
+                          end: datetime | None = None,
+                          session_id: str | None = None,
+                          recorded_since: datetime | None = None
+                          ) -> Iterator[dict]:
+        """Stream distinct time windows without loading a large range at once."""
+        with self.db.session_scope() as db:
+            stmt = select(TimeHistoryRow).where(TimeHistoryRow.channel == channel)
+            if recorded_since is not None:
+                stmt = stmt.where(TimeHistoryRow.recorded_at >= recorded_since)
+            if session_id is not None:
+                stmt = stmt.where(TimeHistoryRow.session_id == session_id)
+            if start is not None:
+                stmt = stmt.where(TimeHistoryRow.timestamp_utc >= start)
+            if end is not None:
+                stmt = stmt.where(TimeHistoryRow.timestamp_utc <= end)
+            stmt = stmt.order_by(TimeHistoryRow.timestamp_utc.asc())
+            rows = db.execute(
+                stmt.execution_options(yield_per=1000)).scalars()
+            seen: set[tuple] = set()
+            for row in rows:
+                key = (row.file_result_id, row.timestamp_utc)
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield self._metric_dict(row)
+
+    def list_recent_time_history(self, channel: str, limit: int = 500,
+                                 session_id: str | None = None,
+                                 recorded_since: datetime | None = None
+                                 ) -> list[dict]:
+        """Return the newest ``limit`` windows in chronological order."""
+        with self.db.session_scope() as db:
+            stmt = select(TimeHistoryRow).where(TimeHistoryRow.channel == channel)
+            if recorded_since is not None:
+                stmt = stmt.where(TimeHistoryRow.recorded_at >= recorded_since)
+            if session_id is not None:
+                stmt = stmt.where(TimeHistoryRow.session_id == session_id)
+            rows = db.execute(
+                stmt.order_by(TimeHistoryRow.timestamp_utc.desc()).limit(limit)
+            ).scalars().all()
+            rows.reverse()
+            return self._dedupe_metrics([self._metric_dict(r) for r in rows])
+
     def count_time_history(self, channel: str,
                            start: datetime | None = None,
                            end: datetime | None = None,
@@ -656,70 +717,113 @@ class Repository:
             return int(db.execute(stmt).scalar_one())
 
     @staticmethod
-    def aggregate_minutes(rows: list[dict]) -> list[dict]:
-        """Group 10 s API rows into energy-correct minute rows."""
-        groups: dict[str, list[dict]] = {}
+    def aggregate_minutes(rows: Iterable[dict]) -> list[dict]:
+        """Group streaming 10 s API rows into energy-correct minute rows.
+
+        Only one accumulator per minute is kept, so a caller can pass a
+        generator over a multi-day range without loading every raw row.
+        """
+        buckets: dict[str, dict[str, Any]] = {}
         for row in rows:
             try:
                 stamp = datetime.fromisoformat(row["timestamp_utc"])
                 key = stamp.replace(second=0, microsecond=0).isoformat()
             except (KeyError, TypeError, ValueError):
                 continue
-            groups.setdefault(key, []).append(row)
-
-        def energy(values, weights):
-            power = 0.0
-            total = 0.0
-            for value, weight in zip(values, weights):
-                if value is None or not math.isfinite(float(value)) or weight <= 0:
-                    continue
-                power += 10 ** (float(value) / 10.0) * float(weight)
-                total += float(weight)
-            return 10 * math.log10(power / total) if total > 0 and power > 0 else None
-
-        def peak(key):
-            vals = [r.get(key) for r in rows_for if r.get(key) is not None]
-            return max(vals) if vals else None
-
-        output: list[dict] = []
-        for key, rows_for in sorted(groups.items()):
-            weights = [float(r.get("duration_s") or 0.0) for r in rows_for]
-            first = rows_for[0]
-            item = dict(first)
-            item["timestamp_utc"] = key
-            item["duration_s"] = sum(weights)
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = {
+                    "first": dict(row),
+                    "duration": 0.0,
+                    "energy": {name: [0.0, 0.0] for name in
+                               ("laeq", "lceq", "lzeq")},
+                    "peaks": {name: None for name in
+                              ("lafmax", "lasmax", "lcsmax", "lzpeak",
+                               "lcpeak", "lapeak")},
+                    "instant": {},
+                    "doses": {name: 0.0 for name in
+                              ("dose_niosh", "dose_osha_pel",
+                               "dose_osha_hca", "dose_eu_iso")},
+                    "freq": {},
+                    "n_samples": 0,
+                    "moments": {name: 0.0 for name in
+                                ("s1", "s2", "s3", "s4")},
+                    "any": {name: False for name in
+                            ("overload", "underrange", "artifact")},
+                    "all": {name: True for name in
+                            ("wearing", "valid", "calibrated")},
+                    "event_type": 0,
+                    "event_severity": 0,
+                }
+                buckets[key] = bucket
+            weight = float(row.get("duration_s") or 0.0)
+            bucket["duration"] += weight
             for name in ("laeq", "lceq", "lzeq"):
-                item[name] = energy((r.get(name) for r in rows_for), weights)
-            for name in ("lafmax", "lasmax", "lcsmax", "lzpeak", "lcpeak",
-                         "lapeak"):
-                item[name] = peak(name)
+                value = row.get(name)
+                if (value is not None and weight > 0
+                        and math.isfinite(float(value))):
+                    entry = bucket["energy"][name]
+                    entry[0] += 10 ** (float(value) / 10.0) * weight
+                    entry[1] += weight
+            for name in bucket["peaks"]:
+                value = row.get(name)
+                if value is not None:
+                    current = bucket["peaks"][name]
+                    if current is None or float(value) > current:
+                        bucket["peaks"][name] = float(value)
             for name in ("laf", "las", "lcf", "lcs"):
-                item[name] = rows_for[-1].get(name)
-            for name in ("dose_niosh", "dose_osha_pel", "dose_osha_hca",
-                         "dose_eu_iso"):
-                item[name] = sum(float(r.get(name) or 0.0) for r in rows_for)
-            freq: dict[str, list[float]] = {}
-            for row in rows_for:
-                for name, value in (row.get("freq_spl") or {}).items():
-                    if value is not None:
-                        freq.setdefault(name, []).append(float(value))
+                bucket["instant"][name] = row.get(name)
+            for name in bucket["doses"]:
+                bucket["doses"][name] += float(row.get(name) or 0.0)
+            for name, value in (row.get("freq_spl") or {}).items():
+                if value is None or not math.isfinite(float(value)):
+                    continue
+                entry = bucket["freq"].setdefault(name, [0.0, 0])
+                entry[0] += 10 ** (float(value) / 10.0)
+                entry[1] += 1
+            bucket["n_samples"] += int(row.get("n_samples") or 0)
+            for name in bucket["moments"]:
+                bucket["moments"][name] += float(row.get(name) or 0.0)
+            for name in bucket["any"]:
+                bucket["any"][name] = (
+                    bucket["any"][name] or bool(row.get(name)))
+            for name in bucket["all"]:
+                bucket["all"][name] = (
+                    bucket["all"][name] and bool(row.get(name)))
+            bucket["event_type"] = max(
+                bucket["event_type"], int(row.get("event_type") or 0))
+            bucket["event_severity"] = max(
+                bucket["event_severity"],
+                int(row.get("event_severity") or 0))
+        output: list[dict] = []
+        for key in sorted(buckets):
+            bucket = buckets[key]
+            item = bucket["first"]
+            item["timestamp_utc"] = key
+            item["duration_s"] = bucket["duration"]
+            for name, (power, total) in bucket["energy"].items():
+                item[name] = (10 * math.log10(power / total)
+                              if total > 0 and power > 0 else None)
+            for name, value in bucket["peaks"].items():
+                item[name] = value
+            for name, value in bucket["instant"].items():
+                item[name] = value
+            for name, value in bucket["doses"].items():
+                item[name] = value
             item["freq_spl"] = {
-                name: energy(values, [1.0] * len(values))
-                for name, values in freq.items()
+                name: (10 * math.log10(power / count)
+                       if count > 0 and power > 0 else None)
+                for name, (power, count) in bucket["freq"].items()
             }
-            item["n_samples"] = sum(int(r.get("n_samples") or 0) for r in rows_for)
-            for name in ("s1", "s2", "s3", "s4"):
-                item[name] = sum(float(r.get(name) or 0.0) for r in rows_for)
-            item["overload"] = any(bool(r.get("overload")) for r in rows_for)
-            item["underrange"] = any(bool(r.get("underrange")) for r in rows_for)
-            item["wearing"] = all(bool(r.get("wearing")) for r in rows_for)
-            item["valid"] = all(bool(r.get("valid")) for r in rows_for)
-            item["artifact"] = any(bool(r.get("artifact")) for r in rows_for)
-            item["event_type"] = max(int(r.get("event_type") or 0)
-                                     for r in rows_for)
-            item["event_severity"] = max(int(r.get("event_severity") or 0)
-                                         for r in rows_for)
-            item["calibrated"] = all(bool(r.get("calibrated")) for r in rows_for)
+            item["n_samples"] = bucket["n_samples"]
+            for name, value in bucket["moments"].items():
+                item[name] = value
+            for name, value in bucket["any"].items():
+                item[name] = value
+            for name, value in bucket["all"].items():
+                item[name] = value
+            item["event_type"] = bucket["event_type"]
+            item["event_severity"] = bucket["event_severity"]
             output.append(item)
         return output
 
@@ -804,6 +908,13 @@ class Repository:
             db.add(row)
             db.flush()
             return int(row.id)
+
+    def get_event(self, event_id: str) -> dict | None:
+        with self.db.session_scope() as db:
+            row = db.execute(
+                select(EventRow).where(EventRow.event_id == event_id)
+            ).scalars().first()
+            return self._event_dict(row) if row else None
 
     def list_events(self, session_id: str | None = None,
                     channel: str | None = None,

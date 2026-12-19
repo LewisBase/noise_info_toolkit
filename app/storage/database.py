@@ -2,6 +2,7 @@
 """SQLite engine/session management with WAL and busy timeout."""
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -10,6 +11,8 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from .models import Base
+
+logger = logging.getLogger(__name__)
 
 
 class Database:
@@ -24,6 +27,7 @@ class Database:
         event.listen(self.engine, "connect", self._set_pragmas)
         Base.metadata.create_all(self.engine)
         self._ensure_columns()
+        self._dedupe_time_history()
         self._session_factory = sessionmaker(
             bind=self.engine, autocommit=False, autoflush=False,
             expire_on_commit=False,
@@ -52,6 +56,32 @@ class Database:
                     if name not in existing:
                         conn.exec_driver_sql(
                             f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            # Retried files look up their existing window by
+            # (file_result_id, timestamp_utc); keep that lookup indexed even on
+            # databases created before file_result_id existed.
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_time_history_file_result_time "
+                "ON time_history(file_result_id, timestamp_utc)")
+
+    def _dedupe_time_history(self) -> None:
+        """Drop duplicate windows left by older retry behavior.
+
+        Rows with the same file_result_id and timestamp are duplicate
+        insertions of one measurement window; keep the newest row.
+        """
+        with self.engine.begin() as conn:
+            result = conn.exec_driver_sql("""
+                DELETE FROM time_history
+                WHERE file_result_id IS NOT NULL
+                  AND id NOT IN (
+                    SELECT MAX(id) FROM time_history
+                    WHERE file_result_id IS NOT NULL
+                    GROUP BY file_result_id, timestamp_utc
+                  )
+            """)
+            if result.rowcount and result.rowcount > 0:
+                logger.info("removed %d duplicate time_history rows",
+                            result.rowcount)
 
     @staticmethod
     def _set_pragmas(dbapi_connection, _connection_record) -> None:

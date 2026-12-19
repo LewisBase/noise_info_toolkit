@@ -193,6 +193,10 @@ class EventAudioCapture:
                 triggers=self._triggers(result),
             )
             self._ring_push(samples)
+            if self.post_n <= 0:
+                # post_s == 0 means the trigger window ends the clip; do not
+                # wait for the next (post-trigger) analysis chunk.
+                return self._finalize()
             return None
 
         self._ring_push(samples)
@@ -205,13 +209,23 @@ class EventAudioCapture:
             raise RuntimeError("no active event")
         data = (np.concatenate([event.pre] + event.chunks)
                 if event.chunks else event.pre)
-        data = data[-self.max_n:].astype(np.float32, copy=False)
-        pre_s = event.pre.size / self.fs
-        audio_start = event.start_utc - timedelta(seconds=pre_s)
+        full_start = event.start_utc - timedelta(seconds=event.pre.size / self.fs)
+        # If the clip hit max_s, samples were removed from the front.  Shift the
+        # metadata by the same amount instead of reporting the original start.
+        dropped = max(0, data.size - self.max_n)
+        if dropped:
+            data = data[dropped:]
+        data = data.astype(np.float32, copy=False)
+        pre_samples = max(0, event.pre.size - dropped)
+        pre_s = pre_samples / self.fs
+        audio_start = full_start + timedelta(seconds=dropped / self.fs)
         audio_end = audio_start + timedelta(seconds=data.size / self.fs)
         event_samples = max(0, int(round(
             (event.event_end_utc - event.start_utc).total_seconds() * self.fs)))
-        post_s = max(0.0, data.size / self.fs - pre_s - event_samples / self.fs)
+        retained_event_samples = max(
+            0, event_samples - max(0, dropped - event.pre.size))
+        post_s = max(0.0, (
+            data.size - pre_samples - retained_event_samples) / self.fs)
 
         filename = (f"{event.start_utc:%Y%m%d_%H%M%S}_"
                     f"{event.event_id[:8]}.wav")

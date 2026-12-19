@@ -66,6 +66,35 @@ def test_event_audio_flush_at_boundary(tmp_path: Path) -> None:
     assert clip.post_s == pytest.approx(0.0, abs=1e-6)
 
 
+def test_event_audio_post_zero_finishes_on_trigger(tmp_path: Path) -> None:
+    capture = EventAudioCapture(fs=1000, out_dir=tmp_path,
+                                pre_s=1.0, post_s=0.0, max_s=10.0)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    capture.push(np.ones(1000, dtype=np.float32), t0, EventResult())
+    clip = capture.push(np.ones(1000, dtype=np.float32),
+                        t0 + timedelta(seconds=1), _event())
+    assert clip is not None
+    assert clip.audio_start_utc == t0
+    assert clip.audio_end_utc == t0 + timedelta(seconds=2)
+    assert clip.post_s == pytest.approx(0.0, abs=1e-6)
+    assert capture.flush() is None
+
+
+def test_event_audio_max_duration_moves_metadata(tmp_path: Path) -> None:
+    capture = EventAudioCapture(fs=1000, out_dir=tmp_path,
+                                pre_s=1.0, post_s=1.0, max_s=2.0,
+                                min_gap_s=0.0)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    capture.push(np.ones(1000, dtype=np.float32), t0, _event())
+    clip = capture.push(np.ones(1000, dtype=np.float32),
+                        t0 + timedelta(seconds=1), EventResult())
+    assert clip is not None
+    assert clip.audio_start_utc == t0
+    assert clip.audio_end_utc == t0 + timedelta(seconds=2)
+    assert clip.pre_s == pytest.approx(0.0, abs=1e-6)
+    assert clip.post_s == pytest.approx(1.0, abs=1e-6)
+
+
 def _job(tmp_path: Path, *, active: bool = False,
          verified: bool = True) -> SourceJob:
     path = tmp_path / "CH1_test.tdms"

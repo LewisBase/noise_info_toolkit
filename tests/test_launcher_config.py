@@ -71,6 +71,13 @@ def test_validate_rejects_same_ports(tmp_path: Path) -> None:
     assert any("不能相同" in item for item in cfg.validate_values(values))
 
 
+def test_validate_rejects_nonpositive_rescan_interval(tmp_path: Path) -> None:
+    values = cfg.sample_values(tmp_path)
+    values["rescan_interval_s"] = 0
+    assert any("兜底全量扫描间隔" in item
+               for item in cfg.validate_values(values))
+
+
 def test_valid_defaults_pass(tmp_path: Path) -> None:
     assert cfg.validate_values(cfg.sample_values(tmp_path)) == []
 

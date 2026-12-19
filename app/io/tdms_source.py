@@ -89,33 +89,43 @@ class TdmsChannelSource:
             from nptdms import TdmsFile
             tdms_file = TdmsFile.open(str(self.path))
         self._tdms = tdms_file
-        groups = list(self._tdms.groups())
-        if not groups:
-            raise ValueError(f"no groups in TDMS file: {self.path}")
-        self.group = next((g for g in groups if g.name == group), groups[0])
-        channels = list(self.group.channels())
-        if not channels:
-            raise ValueError(f"no channels in group {self.group.name}")
-        self.channel = next((c for c in channels if c.name == channel), channels[0])
-        self.properties = dict(getattr(self.channel, "properties", {}) or {})
-        self.channel_name = str(getattr(self.channel, "name", channel or "CH1"))
         try:
-            self.fs = self._read_sample_rate(self.properties)
-            self.sample_rate_estimated = False
-        except ValueError:
-            if fallback_fs is None:
-                raise
-            if int(fallback_fs) <= 0:
-                raise
-            self.fs = int(fallback_fs)
-            self.sample_rate_estimated = True
-        self.start_utc = _to_utc(
-            _first(self.properties, "wf_start_time", "WF_Start_Time"),
-            self.path)
-        self.unit = str(_first(
-            self.properties, "unit_string", "NI_UnitDescription", "Units",
-            default=""))
-        self.total = int(len(self.channel))
+            groups = list(self._tdms.groups())
+            if not groups:
+                raise ValueError(f"no groups in TDMS file: {self.path}")
+            self.group = next((g for g in groups if g.name == group), groups[0])
+            channels = list(self.group.channels())
+            if not channels:
+                raise ValueError(f"no channels in group {self.group.name}")
+            self.channel = next((c for c in channels if c.name == channel),
+                                channels[0])
+            self.properties = dict(
+                getattr(self.channel, "properties", {}) or {})
+            self.channel_name = str(getattr(self.channel, "name",
+                                           channel or "CH1"))
+            try:
+                self.fs = self._read_sample_rate(self.properties)
+                self.sample_rate_estimated = False
+            except ValueError:
+                if fallback_fs is None:
+                    raise
+                if int(fallback_fs) <= 0:
+                    raise
+                self.fs = int(fallback_fs)
+                self.sample_rate_estimated = True
+            self.start_utc = _to_utc(
+                _first(self.properties, "wf_start_time", "WF_Start_Time"),
+                self.path)
+            self.unit = str(_first(
+                self.properties, "unit_string", "NI_UnitDescription", "Units",
+                default=""))
+            self.total = int(len(self.channel))
+        except Exception:
+            # A corrupt/unsupported file must not leak an open TDMS handle.
+            close = getattr(tdms_file, "close", None)
+            if callable(close):
+                close()
+            raise
 
     @staticmethod
     def _read_sample_rate(props: dict) -> int:

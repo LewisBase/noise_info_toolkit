@@ -77,3 +77,41 @@ def test_pipeline_3s_tone(tmp_path: Path) -> None:
     # so it is intentionally captured as an acoustic event.
     assert len(result.events) == 1
     assert result.events[0].path.is_file()
+
+
+def test_pipeline_uses_configured_event_audio_subtype(
+        tmp_path: Path, monkeypatch) -> None:
+    from app.services import streaming_pipeline
+
+    captured = {}
+
+    class FakeCapture:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def push(self, *args, **kwargs):
+            return None
+
+        def flush(self):
+            return None
+
+    monkeypatch.setattr(streaming_pipeline, "EventAudioCapture", FakeCapture)
+    fs = 8000
+    data = np.zeros(fs, dtype=np.float64)
+    channel = FakeChannel(data, {
+        "wf_increment": 1 / fs,
+        "wf_start_time": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "unit_string": "Pa",
+    })
+    path = tmp_path / "silence.tdms"
+    path.write_bytes(b"tdms")
+    source = TdmsChannelSource(path, tdms_file=FakeTdms(channel))
+    result = process_tdms_file(
+        path,
+        PipelineConfig(read_window_s=1.0, analysis_step_s=1.0,
+                       persist_window_s=1.0, event_dir=tmp_path / "events",
+                       event_audio_subtype="PCM_16"),
+        source=source,
+    )
+    assert captured["subtype"] == "PCM_16"
+    assert isinstance(result.capture, FakeCapture)

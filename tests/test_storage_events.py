@@ -33,4 +33,6 @@ def test_event_roundtrip(tmp_path: Path) -> None:
     events = repo.list_events(session_id=sid, channel="CH1")
     assert events[0]["event_id"] == "evt-1"
     assert events[0]["audio_sha256"] == sha
+    assert repo.get_event("evt-1")["audio_path"] == str(audio)
+    assert repo.get_event("missing") is None
     db.close()

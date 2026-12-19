@@ -30,6 +30,7 @@ def cmd_process(args: argparse.Namespace) -> int:
         event_post_s=settings.event_post_s,
         event_max_s=settings.event_max_s,
         event_min_gap_s=settings.event_min_gap_s,
+        event_audio_subtype=settings.event_audio_subtype,
         event_dir=Path(args.event_dir or settings.event_dir),
     )
     rows = []

@@ -28,11 +28,14 @@ logger = logging.getLogger(__name__)
 
 
 def wait_stable(path: Path, stable_s: float = 2.0,
-                timeout_s: float = 300.0) -> bool:
+                timeout_s: float = 300.0,
+                stop_event: threading.Event | None = None) -> bool:
     deadline = time.monotonic() + timeout_s
     last = None
     changed_at = time.monotonic()
     while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False
         try:
             stat = path.stat()
         except FileNotFoundError:
@@ -244,7 +247,10 @@ class ProcessingService:
             except queue.Empty:
                 continue
             try:
-                if wait_stable(path, self.settings.stable_seconds):
+                stable = wait_stable(
+                    path, self.settings.stable_seconds,
+                    stop_event=self._stop)
+                if stable and not self._stop.is_set():
                     self.process_path(path)
             except Exception as exc:  # keep the worker alive
                 self._last_error = str(exc)
@@ -313,6 +319,7 @@ class ProcessingService:
             event_post_s=post_s,
             event_max_s=max_s,
             event_min_gap_s=min_gap_s,
+            event_audio_subtype=self.settings.event_audio_subtype,
             event_dir=self.settings.event_dir,
             event_config=event_config,
         )

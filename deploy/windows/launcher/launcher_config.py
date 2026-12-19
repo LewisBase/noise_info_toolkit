@@ -251,7 +251,8 @@ def validate_values(values: dict[str, Any]) -> list[str]:
         errors.append("后端端口和前端端口不能相同")
     for key, label in (("read_window_s", "读取窗口"),
                        ("analysis_step_s", "分析步长"),
-                       ("persist_window_s", "入库窗口")):
+                       ("persist_window_s", "入库窗口"),
+                       ("rescan_interval_s", "兜底全量扫描间隔")):
         value = values.get(key)
         if not isinstance(value, (int, float)) or value <= 0:
             errors.append(f"{label}必须大于 0")

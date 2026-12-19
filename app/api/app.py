@@ -291,8 +291,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Give a newly-connected browser the latest row from the current
             # run. SSE only carries events after the connection, so this
             # snapshot avoids an empty ticker after a file was processed.
-            recent = repo.list_time_history(
-                channel, recorded_since=since, limit=limit)
+            recent = repo.list_recent_time_history(
+                channel, limit=limit, recorded_since=since)
             for item in recent:
                 payload = json.dumps({"type": "metric", "item": item},
                                      ensure_ascii=False)
@@ -447,10 +447,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         total = repo.count_time_history(channel, start=start, end=end,
                                         recorded_since=recorded_since)
         if aggregate == "minute":
-            raw = repo.list_time_history(
-                channel, start=start, end=end, limit=10000, offset=0,
-                recorded_since=recorded_since)
-            items = repo.aggregate_minutes(raw)
+            # Stream all matching windows and aggregate incrementally.  The old
+            # implementation only read the first 10000 raw rows, so a 7-day
+            # view silently covered just over one day of data.
+            items = repo.aggregate_minutes(repo.iter_time_history(
+                channel, start=start, end=end,
+                recorded_since=recorded_since))
             total = len(items)
             items = items[offset:offset + limit]
         else:
@@ -527,8 +529,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/events/{event_id}/audio")
     def event_audio(event_id: str, _: None = Depends(require_operator)):
-        items = repo.list_events(limit=5000)
-        row = next((e for e in items if e["event_id"] == event_id), None)
+        row = repo.get_event(event_id)
         if row is None or not row.get("audio_path"):
             raise HTTPException(status_code=404, detail="event audio not found")
         path = Path(row["audio_path"])

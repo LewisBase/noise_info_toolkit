@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,12 +11,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-nptdms = pytest.importorskip("nptdms")
-from nptdms import ChannelObject, TdmsWriter
-
 from app.config import Settings
-from app.services.processing_service import ProcessingService
+import app.services.processing_service as processing_module
+from app.services.processing_service import ProcessingService, wait_stable
 from app.storage import Database
+
+
+def _tdms_writer():
+    """Import TDMS only for tests that need it; keep pure-Python tests runnable."""
+    pytest.importorskip("nptdms")
+    from nptdms import ChannelObject, TdmsWriter
+    return ChannelObject, TdmsWriter
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -28,6 +34,7 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 def test_process_path_writes_rows_and_events(tmp_path: Path) -> None:
+    ChannelObject, TdmsWriter = _tdms_writer()
     fs, seconds = 8000, 3
     t = np.arange(fs * seconds) / fs
     rms = 20e-6 * 10 ** (94 / 20)
@@ -67,6 +74,7 @@ def test_process_path_writes_rows_and_events(tmp_path: Path) -> None:
 
 def test_filename_channel_prefix_overrides_internal_name(tmp_path: Path) -> None:
     """Field files distinguish CH1/CH2 by name, not by TDMS channel name."""
+    ChannelObject, TdmsWriter = _tdms_writer()
     fs, seconds = 8000, 2
     t = np.arange(fs * seconds) / fs
     rms = 20e-6 * 10 ** (94 / 20)
@@ -97,6 +105,7 @@ def test_filename_channel_prefix_overrides_internal_name(tmp_path: Path) -> None
 
 def test_system_calibration_converts_raw_counts_to_spl(tmp_path: Path) -> None:
     """A raw/counts TDMS uses the latest system calibration record."""
+    ChannelObject, TdmsWriter = _tdms_writer()
     from app.domain.calibration import Calibration
 
     fs, seconds = 8000, 2
@@ -186,7 +195,50 @@ def test_watcher_is_recursive(tmp_path: Path, monkeypatch) -> None:
     db.close()
 
 
-def test_queue_overflow_is_logged_and_retried(tmp_path: Path, caplog) -> None:
+def test_wait_stable_can_be_cancelled(tmp_path: Path) -> None:
+    path = tmp_path / "CH1_wait.tdms"
+    path.write_bytes(b"x")
+    stop = threading.Event()
+    stop.set()
+    started = time.monotonic()
+    assert wait_stable(path, stable_s=5.0, timeout_s=30.0,
+                       stop_event=stop) is False
+    assert time.monotonic() - started < 1.0
+
+
+def test_stop_cancels_inflight_wait_and_skips_processing(
+        tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    service._start_watcher = lambda: None
+    service._observer = None
+    entered = threading.Event()
+    processed = []
+
+    def blocking_wait(path, stable_s=2.0, timeout_s=300.0, stop_event=None):
+        assert stop_event is not None
+        entered.set()
+        stop_event.wait(2.0)
+        return False
+
+    monkeypatch.setattr(processing_module, "wait_stable", blocking_wait)
+    monkeypatch.setattr(service, "process_path",
+                        lambda path, channel=None: processed.append(path))
+    service.start()
+    path = settings.watch_dir / "CH1_stop.tdms"
+    path.write_bytes(b"x")
+    assert service._enqueue(path) is True
+    assert entered.wait(2.0)
+
+    service.stop(timeout=1.0)
+    assert processed == []
+    assert service._worker.is_alive() is False
+    db.close()
+
+
+def test_queue_overflow_is_logged_and_retried(
+        tmp_path: Path, monkeypatch) -> None:
     settings = _settings(tmp_path)
     db = Database(settings.db_path)
     service = ProcessingService(settings, db, queue_size=1)
@@ -194,11 +246,14 @@ def test_queue_overflow_is_logged_and_retried(tmp_path: Path, caplog) -> None:
     second = settings.watch_dir / "CH1_b.tdms"
     first.write_bytes(b"1")
     second.write_bytes(b"2")
+    errors = []
+    monkeypatch.setattr(
+        processing_module.logger, "error",
+        lambda message, *args: errors.append(message % args))
 
-    with caplog.at_level("ERROR", logger="app.services.processing_service"):
-        assert service._enqueue(first) is True
-        assert service._enqueue(second) is False
-    assert "queue overflow" in caplog.text
+    assert service._enqueue(first) is True
+    assert service._enqueue(second) is False
+    assert any("queue overflow" in message for message in errors)
     assert second not in service._known_files
     events = service.repo.list_system_events(limit=5)
     assert any(item["code"] == "queue_overflow" for item in events)
