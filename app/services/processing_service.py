@@ -159,6 +159,21 @@ class ProcessingService:
                 self._queue.qsize())
         return enqueued
 
+    def requeue_quarantined(self) -> int:
+        """Retry files held for missing calibration after calibration changes."""
+        if not self._started or not self._worker.is_alive():
+            return 0
+        count = 0
+        for raw in self.repo.job_file_paths(("quarantined",)):
+            path = Path(raw)
+            with self._enqueue_lock:
+                self._known_files.pop(path, None)
+            if self._enqueue(path):
+                count += 1
+        if count:
+            logger.info("requeued %d quarantined files", count)
+        return count
+
     def _enqueue(self, path: Path) -> bool:
         if path.suffix.lower() != ".tdms" or not path.is_file():
             return False
@@ -300,38 +315,28 @@ class ProcessingService:
             file_size=stat.st_size, file_mtime_ns=stat.st_mtime_ns)
         if job["status"] == "done":
             return
-        logger.info("process start file=%s channel=%s", path.name, channel)
-        self.repo.mark_job(job["id"], "running")
+        if stat.st_size > self.settings.max_file_bytes:
+            message = (f"file size {stat.st_size} exceeds max_file_bytes "
+                       f"{self.settings.max_file_bytes}")
+            logger.warning("%s file=%s channel=%s", message, path.name, channel)
+            self.anomalies.record("file_too_large", 3, f"{path}: {message}")
+            self.repo.mark_job(job["id"], "quarantined", message)
+            return
+
         current_cal = self.repo.current_calibration()
         calibration_id = current_cal.get("id") if current_cal else None
-        session_id = self.repo.get_or_create_session(
-            channel, calibration_id=calibration_id)
-        file_result_id = self.repo.get_or_create_file_result(
-            str(path), channel, stat.st_size, stat.st_mtime_ns,
-            job_id=job["id"], session_id=session_id)
-        event_config, pre_s, post_s, max_s, min_gap_s = self._event_settings()
-        config = PipelineConfig(
-            read_window_s=self.settings.read_window_s,
-            analysis_step_s=self.settings.analysis_step_s,
-            persist_window_s=self.settings.persist_window_s,
-            band_order=self.settings.band_order,
-            event_pre_s=pre_s,
-            event_post_s=post_s,
-            event_max_s=max_s,
-            event_min_gap_s=min_gap_s,
-            event_audio_subtype=self.settings.event_audio_subtype,
-            event_dir=self.settings.event_dir,
-            event_config=event_config,
-        )
+        source = None
+        source_handed_off = False
+        file_result_id: int | None = None
         try:
-            key = (session_id, channel)
             source = TdmsChannelSource(
                 path, channel=source_channel,
                 fallback_fs=self.settings.tdms_fallback_fs)
             file_calibration = source.calibration()
             # A file with an explicit Pa/V sensitivity is authoritative.  A
             # raw/counts file uses the latest system calibration record.
-            if not file_calibration.calibrated and current_cal and current_cal.get("calibrated"):
+            if (not file_calibration.calibrated and current_cal
+                    and current_cal.get("calibrated")):
                 file_calibration = Calibration(
                     name=str(current_cal.get("name", "system")),
                     unit=str(current_cal.get("unit", "counts")),
@@ -340,6 +345,42 @@ class ProcessingService:
                     offset_db=float(current_cal.get("offset_db", 0.0)),
                     calibrated=True,
                 )
+            if self.settings.require_calibration and not file_calibration.calibrated:
+                message = "calibration required before processing"
+                logger.warning("%s file=%s channel=%s", message,
+                               path.name, channel)
+                self.anomalies.record("calibration_required", 2,
+                                      f"{path}: {message}")
+                self.repo.mark_job(job["id"], "quarantined", message)
+                try:
+                    source.close()
+                finally:
+                    source = None
+                return
+
+            logger.info("process start file=%s channel=%s", path.name, channel)
+            self.repo.mark_job(job["id"], "running")
+            session_id = self.repo.get_or_create_session(
+                channel, calibration_id=calibration_id)
+            file_result_id = self.repo.get_or_create_file_result(
+                str(path), channel, stat.st_size, stat.st_mtime_ns,
+                job_id=job["id"], session_id=session_id)
+            event_config, pre_s, post_s, max_s, min_gap_s = self._event_settings()
+            config = PipelineConfig(
+                read_window_s=self.settings.read_window_s,
+                analysis_step_s=self.settings.analysis_step_s,
+                persist_window_s=self.settings.persist_window_s,
+                band_order=self.settings.band_order,
+                event_pre_s=pre_s,
+                event_post_s=post_s,
+                event_max_s=max_s,
+                event_min_gap_s=min_gap_s,
+                event_audio_subtype=self.settings.event_audio_subtype,
+                event_dir=self.settings.event_dir,
+                event_config=event_config,
+            )
+            key = (session_id, channel)
+            source_handed_off = True
             result = process_tdms_file(
                 path, config, channel=channel,
                 source=source,
@@ -352,6 +393,7 @@ class ProcessingService:
                 on_event=lambda clip, fid=file_result_id: self._on_event(
                     session_id, channel, clip, fid),
             )
+            source = None  # process_tdms_file closes the source in finally
             if result.capture is not None:
                 self._captures[key] = result.capture
             self._last_file_results[key] = file_result_id
@@ -368,9 +410,15 @@ class ProcessingService:
         except Exception as exc:
             logger.exception("process failed file=%s channel=%s", path.name,
                              channel)
-            self.repo.finalize_file_result(
-                file_result_id, None, status="failed", error=str(exc))
+            if file_result_id is not None:
+                self.repo.finalize_file_result(
+                    file_result_id, None, status="failed", error=str(exc))
             self.repo.mark_job(job["id"], "failed", str(exc))
+            if source is not None and not source_handed_off:
+                try:
+                    source.close()
+                except Exception:
+                    logger.exception("failed to close source for %s", path)
             raise
         self.repo.mark_job(job["id"], "done")
         self._processed_results += 1

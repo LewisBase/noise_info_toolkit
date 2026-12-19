@@ -247,11 +247,25 @@ CH2_20261205_152251.tdms   ← 内部 Microphone
 - 启动器补充了 `NIT_RESCAN_INTERVAL_S` 的必填/必须大于 0 校验；
 - 处理服务测试的 `nptdms` 改为按测试延迟导入，缺少 TDMS 依赖时队列/监听测试仍会运行。
 
-当前完整测试：`110 passed, 6 skipped`（6 个跳过均为当前环境缺少 `nptdms` 的 TDMS 测试）。
+当前完整测试：`124 passed, 6 skipped`（6 个跳过均为当前环境缺少 `nptdms` 的 TDMS 测试）。
 
-仍需后续确认/实现的配置项（目前未实际生效）：
+此前列出的配置缺口现已落实：
 
-- `NIT_REQUIRE_CALIBRATION`：当前不会阻止未校准数据继续入库；
-- `NIT_MAX_FILE_BYTES`：当前没有文件大小拦截；
-- `NIT_EVENT_RETENTION_DAYS`：当前留存服务只处理源音频，不会清理过期事件音频；
-- `history_step_s`：当前只影响事件检测历史缓存长度，实际时间分辨率仍由分析步长决定。
+- `NIT_REQUIRE_CALIBRATION`：未校准文件进入 `quarantined`，不产生时程/剂量结果；登记有效校准后自动重新入队；
+- `NIT_MAX_FILE_BYTES`：超过限制的文件进入 `quarantined`；
+- `NIT_EVENT_RETENTION_DAYS`：production 模式下过期事件音频移入 trash，debug 模式永不删除；
+- `history_step_s`：已移除；事件检测历史缓存长度改为按实际 `analysis_step_s` 构建；
+- `MonitorStart.channel`：已移除；通道选择仅用于页面显示，处理仍覆盖文件内所有通道。
+
+## 2026-12-19 峰度分段校正与校正后剂量
+
+依据 Liu et al., Ear & Hearing 2025;46(6):1428-1439
+(DOI `10.1097/AUD.0000000000001674`) 的 Scheme 3，加入：
+
+- 分钟聚合时由合并的原始矩计算分钟峰度 β；
+- 按 `L'Aeq = LAeq + λ·log10(β/3)` 对每分钟 LAeq 校正，λ 由
+  `NIT_KURTOSIS_LAMBDA` 配置，默认 5.4；
+- 以校正后 LAeq 重新计算 NIOSH/OSHA PEL/OSHA HCA/EU-ISO 分钟剂量，并给出
+  查询范围内未校正与校正后的累计剂量；
+- 历史页和会话页显示校正 LAeq 与校正后累计剂量；
+- 详细公式、字段和适用限制见 [`KURTOSIS_ADJUSTMENT.md`](KURTOSIS_ADJUSTMENT.md)。

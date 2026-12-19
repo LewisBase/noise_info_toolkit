@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     event_max_s: float = 60.0
     event_min_gap_s: float = 2.0
     event_audio_subtype: str = "FLOAT"
+    # Segmented kurtosis adjustment coefficient: L'Aeq = LAeq + lambda*log10(beta/3)
+    kurtosis_lambda: float = 5.4
 
     retention_mode: str = "debug"
     delete_source_after_days: float = 7.0
@@ -82,6 +84,8 @@ class Settings(BaseSettings):
             raise ValueError("event_max_s must be >= event_pre_s + event_post_s")
         if self.rescan_interval_s <= 0:
             raise ValueError("rescan_interval_s must be > 0")
+        if self.kurtosis_lambda < 0:
+            raise ValueError("kurtosis_lambda must be >= 0")
         # Relative .env paths must not depend on the service working directory.
         for field_name in ("watch_dir", "db_path", "log_dir", "event_dir",
                            "temp_dir", "trash_dir", "export_dir"):

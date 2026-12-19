@@ -72,36 +72,38 @@ def process_tdms_file(path: str | Path,
 
     source = source or TdmsChannelSource(
         path, channel=channel, fallback_fs=fallback_fs)
-    calibration = calibration or source.calibration()
-    channel_name = channel or source.channel_name
-    processor = StreamingNoiseProcessor(
-        fs=source.fs,
-        weighting=design_weighting(source.fs),
-        bands=design_bands(source.fs, order=config.band_order),
-        calibration=calibration,
-        qc=QCThresholds(),
-    )
-    detector = EventDetector(config.event_config)
-    if capture is None:
-        capture = EventAudioCapture(
-            fs=source.fs,
-            out_dir=config.event_dir / channel_name,
-            pre_s=config.event_pre_s,
-            post_s=config.event_post_s,
-            max_s=config.event_max_s,
-            min_gap_s=config.event_min_gap_s,
-            subtype=config.event_audio_subtype,
-            calibrated=calibration.calibrated,
-            level_unit="dB SPL" if calibration.calibrated else "dBFS",
-        )
-    result = FileProcessingResult(file_path=path, channel=channel_name,
-                                  sample_rate=int(source.fs))
-    result.capture = capture
-    pending: list[Metrics] = []
-    persist_steps = max(1, int(round(config.persist_window_s / config.analysis_step_s)))
-    step = max(1, int(round(config.analysis_step_s * source.fs)))
-
     try:
+        calibration = calibration or source.calibration()
+        channel_name = channel or source.channel_name
+        processor = StreamingNoiseProcessor(
+            fs=source.fs,
+            weighting=design_weighting(source.fs),
+            bands=design_bands(source.fs, order=config.band_order),
+            calibration=calibration,
+            qc=QCThresholds(),
+        )
+        detector = EventDetector(config.event_config,
+                                 analysis_step_s=config.analysis_step_s)
+        if capture is None:
+            capture = EventAudioCapture(
+                fs=source.fs,
+                out_dir=config.event_dir / channel_name,
+                pre_s=config.event_pre_s,
+                post_s=config.event_post_s,
+                max_s=config.event_max_s,
+                min_gap_s=config.event_min_gap_s,
+                subtype=config.event_audio_subtype,
+                calibrated=calibration.calibrated,
+                level_unit="dB SPL" if calibration.calibrated else "dBFS",
+            )
+        result = FileProcessingResult(file_path=path, channel=channel_name,
+                                      sample_rate=int(source.fs))
+        result.capture = capture
+        pending: list[Metrics] = []
+        persist_steps = max(1, int(round(
+            config.persist_window_s / config.analysis_step_s)))
+        step = max(1, int(round(config.analysis_step_s * source.fs)))
+
         for raw, window_start, _ in source.iter_windows(config.read_window_s):
             samples = calibration.to_pa(raw)
             for offset in range(0, samples.size, step):

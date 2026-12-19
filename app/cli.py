@@ -65,14 +65,20 @@ def cmd_retention(args: argparse.Namespace) -> int:
         trash_dir=settings.trash_dir,
     )
     service = RetentionService(policy, audit_sink=repo.add_retention_audit)
-    report = service.run(repo.task_jobs_for_retention(),
-                         dry_run=not args.apply)
+    dry_run = not args.apply
+    report = service.run(repo.task_jobs_for_retention(), dry_run=dry_run)
     for job_id in report.deleted_jobs:
         repo.mark_source_deleted(job_id)
+    event_report = service.run_events(repo.events_for_retention(),
+                                      dry_run=dry_run)
+    if event_report.deleted_events:
+        repo.mark_events_audio_trashed(event_report.deleted_events)
     print(json.dumps({
         "mode": report.mode, "dry_run": report.dry_run,
         "candidates": report.candidates, "deleted": report.deleted,
         "skipped": report.skipped,
+        "event_candidates": event_report.candidates,
+        "events_deleted": event_report.deleted,
     }, ensure_ascii=False, indent=2))
     db.close()
     return 0

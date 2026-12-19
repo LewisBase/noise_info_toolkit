@@ -25,7 +25,6 @@ class EventConfig:
     peak_threshold_db: float = 140.0
     underrange_db: float = 30.0
     history_s: float = 16.0
-    history_step_s: float = 0.1
 
 
 @dataclass(slots=True)
@@ -51,9 +50,13 @@ class EventDetector:
     classifies; audio capture is handled by ``app.services.event_audio``.
     """
 
-    def __init__(self, config: EventConfig | None = None):
+    def __init__(self, config: EventConfig | None = None,
+                 analysis_step_s: float = 1.0):
         self.config = config or EventConfig()
-        maxlen = int(self.config.history_s / self.config.history_step_s) + 2
+        step = float(analysis_step_s)
+        if not step > 0:
+            raise ValueError("analysis_step_s must be > 0")
+        maxlen = max(1, int(self.config.history_s / step) + 2)
         self._history: deque[tuple[float, float]] = deque(maxlen=maxlen)
         self._time = 0.0
         self._background_power: Optional[float] = None

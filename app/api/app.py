@@ -72,7 +72,6 @@ class EventSettings(BaseModel):
     peak_threshold_db: float = Field(140.0, ge=80, le=200)
     underrange_db: float = Field(30.0, ge=0, le=120)
     history_s: float = Field(16.0, ge=1, le=120)
-    history_step_s: float = Field(0.1, ge=0.01, le=5)
     pre_s: float = Field(5.0, ge=0, le=60)
     post_s: float = Field(10.0, ge=0, le=120)
     max_s: float = Field(60.0, ge=1, le=600)
@@ -95,7 +94,6 @@ class EventReview(BaseModel):
 
 class MonitorStart(BaseModel):
     watch_directory: str
-    channel: Optional[str] = None
 
 
 class SessionCreate(BaseModel):
@@ -145,7 +143,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.service.stop(timeout=30)
             db.close()
 
-    app = FastAPI(title="Noise Info Toolkit API", version="1.1.0",
+    app = FastAPI(title="Noise Info Toolkit API", version="2.0.0",
                   lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
@@ -194,6 +192,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "watch_directory": str(settings.watch_dir),
             "retention_mode": settings.retention_mode,
+            "kurtosis_lambda": settings.kurtosis_lambda,
             "processing": app.state.service.status(),
         }
 
@@ -450,9 +449,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Stream all matching windows and aggregate incrementally.  The old
             # implementation only read the first 10000 raw rows, so a 7-day
             # view silently covered just over one day of data.
-            items = repo.aggregate_minutes(repo.iter_time_history(
-                channel, start=start, end=end,
-                recorded_since=recorded_since))
+            items = repo.aggregate_minutes(
+                repo.iter_time_history(
+                    channel, start=start, end=end,
+                    recorded_since=recorded_since),
+                kurtosis_lambda=settings.kurtosis_lambda)
             total = len(items)
             items = items[offset:offset + limit]
         else:
@@ -460,7 +461,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 channel, start=start, end=end, limit=limit, offset=offset,
                 recorded_since=recorded_since)
         return {"items": items, "count": len(items), "total": total,
-                "limit": limit, "offset": offset, "aggregate": aggregate}
+                "limit": limit, "offset": offset, "aggregate": aggregate,
+                "kurtosis_lambda": settings.kurtosis_lambda}
 
     @app.get("/api/v1/sessions")
     def sessions(limit: int = Query(50, ge=1, le=500),
@@ -501,11 +503,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def session_metrics(session_id: str, channel: str = "CH1",
                         limit: int = Query(2000, ge=1, le=10000),
                         offset: int = Query(0, ge=0),
+                        aggregate: str = Query("raw",
+                                               pattern="^(raw|minute)$"),
                         _: None = Depends(require_operator)):
-        items = repo.list_time_history(
-            channel, limit=limit, offset=offset, session_id=session_id)
-        return {"items": items, "count": len(items),
-                "limit": limit, "offset": offset}
+        if aggregate == "minute":
+            aggregated = repo.aggregate_minutes(
+                repo.iter_time_history(channel, session_id=session_id),
+                kurtosis_lambda=settings.kurtosis_lambda)
+            total = len(aggregated)
+            items = aggregated[offset:offset + limit]
+        else:
+            items = repo.list_time_history(
+                channel, limit=limit, offset=offset, session_id=session_id)
+            total = repo.count_time_history(channel, session_id=session_id)
+        return {"items": items, "count": len(items), "total": total,
+                "limit": limit, "offset": offset, "aggregate": aggregate,
+                "kurtosis_lambda": settings.kurtosis_lambda}
 
     @app.get("/api/v1/sessions/{session_id}/events")
     def session_events(session_id: str, channel: str | None = None,
@@ -546,8 +559,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             offset_db=payload.offset_db, calibrated=payload.calibrated)
         calibration_id = repo.add_calibration(
             calibration, payload.name, payload.certificate)
+        requeued = 0
+        try:
+            requeued = app.state.service.requeue_quarantined()
+        except Exception:
+            logger.exception("failed to requeue quarantined files")
         return {"id": calibration_id, "name": payload.name,
-                "calibrated": payload.calibrated}
+                "calibrated": payload.calibrated,
+                "requeued_files": requeued}
 
     @app.get("/api/v1/calibrations/current")
     def current_calibration(_: None = Depends(require_operator)):
@@ -586,9 +605,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def retention_preview(_: None = Depends(require_admin)):
         service = retention_service()
         report = service.run(repo.task_jobs_for_retention(), dry_run=True)
+        event_report = service.run_events(
+            repo.events_for_retention(), dry_run=True)
         return {
             "mode": report.mode, "dry_run": report.dry_run,
             "candidates": report.candidates, "deleted": report.deleted,
+            "event_candidates": event_report.candidates,
+            "events_deleted": event_report.deleted,
         }
 
     @app.post("/api/v1/retention/run")
@@ -598,9 +621,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              dry_run=settings.retention_dry_run)
         for job_id in report.deleted_jobs:
             repo.mark_source_deleted(job_id)
+        event_report = service.run_events(
+            repo.events_for_retention(),
+            dry_run=settings.retention_dry_run)
+        if event_report.deleted_events:
+            repo.mark_events_audio_trashed(event_report.deleted_events)
         return {
             "mode": report.mode, "dry_run": report.dry_run,
             "candidates": report.candidates, "deleted": report.deleted,
+            "event_candidates": event_report.candidates,
+            "events_deleted": event_report.deleted,
         }
 
     return app

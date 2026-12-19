@@ -27,6 +27,7 @@ def test_defaults_are_debug_and_10s(tmp_path: Path) -> None:
     assert settings.event_pre_s == 5.0
     assert settings.event_post_s == 10.0
     assert settings.rescan_interval_s == 300.0
+    assert settings.kurtosis_lambda == 5.4
 
 
 def test_relative_paths_are_resolved(tmp_path: Path) -> None:
@@ -51,3 +52,8 @@ def test_invalid_retention_mode_rejected(tmp_path: Path) -> None:
 def test_invalid_rescan_interval_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         _settings(tmp_path, rescan_interval_s=0)
+
+
+def test_invalid_kurtosis_lambda_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        _settings(tmp_path, kurtosis_lambda=-0.1)

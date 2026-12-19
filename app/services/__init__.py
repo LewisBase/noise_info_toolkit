@@ -5,11 +5,15 @@ from .anomalies import AnomalyService, SystemEvent
 from .export_manager import ExportManager
 from .retention import (
     AuditEntry,
+    EventAudioJob,
+    EventRetentionReport,
     RetentionPolicy,
     RetentionReport,
     RetentionService,
     SourceJob,
+    can_delete_event_audio,
     can_delete_source,
+    event_audio_eligible,
     source_eligible,
 )
 from .streaming_pipeline import (
@@ -25,11 +29,15 @@ __all__ = [
     "SystemEvent",
     "ExportManager",
     "AuditEntry",
+    "EventAudioJob",
+    "EventRetentionReport",
     "RetentionPolicy",
     "RetentionReport",
     "RetentionService",
     "SourceJob",
+    "can_delete_event_audio",
     "can_delete_source",
+    "event_audio_eligible",
     "source_eligible",
     "FileProcessingResult",
     "PipelineConfig",

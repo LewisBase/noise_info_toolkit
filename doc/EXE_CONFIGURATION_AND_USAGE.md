@@ -136,6 +136,7 @@ NIT_PERSIST_WINDOW_S=10
 NIT_BAND_ORDER=4
 NIT_STABLE_SECONDS=2
 NIT_RESCAN_INTERVAL_S=300
+NIT_KURTOSIS_LAMBDA=5.4
 NIT_TDMS_FALLBACK_FS=48000
 ```
 
@@ -143,6 +144,7 @@ NIT_TDMS_FALLBACK_FS=48000
 - 1 s 分析步长；
 - 10 s 入库；
 - 即使 watchdog 正常也会每 300 s 做一次兜底全量扫描，补漏并重试队列溢出文件；
+- 峰度分段校正：`L'Aeq = LAeq + λ·log10(β/3)`，默认 λ=5.4；
 - 48 kHz 仅用于 TDMS 缺失采样率时；
 - 必须与录音设备一致。
 
@@ -174,7 +176,7 @@ NIT_AUTO_EXPORT_ON_STOP=true
 ```
 
 - `debug`：不删除任何音频；
-- `production`：才可能执行留存策略；
+- `production`：才可能执行留存策略；源音频和过期事件音频都先移入 trash；
 - 第一次 production 必须 `DRY_RUN=true`；
 - 停止监测后在后台自动导出 CSV，不阻塞停止请求。
 

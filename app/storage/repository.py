@@ -13,9 +13,13 @@ from typing import Any, Iterable, Iterator, Optional
 
 from sqlalchemy import func, select
 
+from app.domain.dose import DoseStandard, calculate_dose_increment
+from app.domain.kurtosis import (
+    DEFAULT_KURTOSIS_LAMBDA, adjust_laeq, kurtosis_from_moments,
+)
 from app.domain.metrics import Metrics
 from app.services.event_audio import EventClip
-from app.services.retention import AuditEntry, SourceJob
+from app.services.retention import AuditEntry, EventAudioJob, SourceJob
 from .database import Database
 from .models import (
     AppConfigRow, CalibrationRow, EventReviewAuditRow, EventRow,
@@ -27,6 +31,16 @@ from .models import (
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":"))
+
+
+_DOSE_STANDARDS = (
+    ("dose_niosh", DoseStandard.NIOSH),
+    ("dose_osha_pel", DoseStandard.OSHA_PEL),
+    ("dose_osha_hca", DoseStandard.OSHA_HCA),
+    ("dose_eu_iso", DoseStandard.EU_ISO),
+)
+_DOSE_FIELDS = tuple(field for field, _ in _DOSE_STANDARDS)
+_ADJUSTED_DOSE_FIELDS = tuple(field + "_adjusted" for field in _DOSE_FIELDS)
 
 
 class Repository:
@@ -249,6 +263,16 @@ class Repository:
             ).scalars().all()
             return [self._job_dict(row) for row in rows]
 
+    def job_file_paths(self, statuses: tuple[str, ...]) -> list[str]:
+        if not statuses:
+            return []
+        with self.db.session_scope() as db:
+            rows = db.execute(
+                select(JobRow.file_path).where(JobRow.status.in_(statuses))
+                .distinct()
+            ).scalars().all()
+            return [str(row) for row in rows]
+
     def mark_job(self, job_id: str, status: str, error: str | None = None) -> None:
         now = datetime.now(timezone.utc)
         with self.db.session_scope() as db:
@@ -304,6 +328,39 @@ class Repository:
                     event_audio_verified=verified, active_event=bool(active),
                 ))
             return result
+
+    def events_for_retention(self) -> list[EventAudioJob]:
+        with self.db.session_scope() as db:
+            rows = db.execute(
+                select(EventRow).where(
+                    EventRow.audio_path.is_not(None),
+                    (EventRow.retention_state.is_(None)
+                     | EventRow.retention_state.notin_(
+                         ("trashed", "deleted"))),
+                )
+            ).scalars().all()
+            result: list[EventAudioJob] = []
+            for row in rows:
+                if not row.audio_path or row.start_time_utc is None:
+                    continue
+                result.append(EventAudioJob(
+                    event_id=row.event_id,
+                    audio_path=Path(row.audio_path),
+                    event_start_utc=row.start_time_utc,
+                    retention_state=row.retention_state or "retained",
+                    audio_bytes=int(row.audio_bytes or 0),
+                ))
+            return result
+
+    def mark_events_audio_trashed(self, event_ids: list[str]) -> None:
+        if not event_ids:
+            return
+        with self.db.session_scope() as db:
+            rows = db.execute(
+                select(EventRow).where(EventRow.event_id.in_(event_ids))
+            ).scalars().all()
+            for row in rows:
+                row.retention_state = "trashed"
 
     def mark_source_deleted(self, job_id: str) -> None:
         with self.db.session_scope() as db:
@@ -717,7 +774,9 @@ class Repository:
             return int(db.execute(stmt).scalar_one())
 
     @staticmethod
-    def aggregate_minutes(rows: Iterable[dict]) -> list[dict]:
+    def aggregate_minutes(
+            rows: Iterable[dict],
+            kurtosis_lambda: float = DEFAULT_KURTOSIS_LAMBDA) -> list[dict]:
         """Group streaming 10 s API rows into energy-correct minute rows.
 
         Only one accumulator per minute is kept, so a caller can pass a
@@ -824,7 +883,43 @@ class Repository:
                 item[name] = value
             item["event_type"] = bucket["event_type"]
             item["event_severity"] = bucket["event_severity"]
+
+            beta = kurtosis_from_moments(
+                bucket["n_samples"],
+                bucket["moments"]["s1"], bucket["moments"]["s2"],
+                bucket["moments"]["s3"], bucket["moments"]["s4"])
+            adjusted, adjustment, applied = adjust_laeq(
+                item.get("laeq"), beta, kurtosis_lambda)
+            item["beta_kurtosis"] = beta
+            item["kurtosis_total"] = beta
+            item["laeq_adjusted"] = adjusted
+            item["kurtosis_adjustment_db"] = adjustment
+            item["kurtosis_adjustment_applied"] = applied
+
+            duration = float(item.get("duration_s") or 0.0)
+            for field, standard in _DOSE_STANDARDS:
+                adjusted_field = field + "_adjusted"
+                if (adjusted is not None and item.get("calibrated")
+                        and duration > 0):
+                    item[adjusted_field] = calculate_dose_increment(
+                        adjusted, duration, standard)
+                else:
+                    item[adjusted_field] = None
             output.append(item)
+
+        cumulative = {field: 0.0 for field in _DOSE_FIELDS}
+        cumulative_adjusted = {field: 0.0 for field in _ADJUSTED_DOSE_FIELDS}
+        for item in output:
+            for field in _DOSE_FIELDS:
+                value = item.get(field)
+                if value is not None:
+                    cumulative[field] += float(value)
+                item["cumulative_" + field] = cumulative[field]
+            for field in _ADJUSTED_DOSE_FIELDS:
+                value = item.get(field)
+                if value is not None:
+                    cumulative_adjusted[field] += float(value)
+                item["cumulative_" + field] = cumulative_adjusted[field]
         return output
 
     @staticmethod

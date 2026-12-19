@@ -46,6 +46,32 @@ def _local_time(value: str | None) -> str:
         return str(value)
 
 
+def _cumulative_dose_frame(frame: pd.DataFrame,
+                           fields: list[str]) -> pd.DataFrame | None:
+    data: dict[str, object] = {}
+    for field in fields:
+        cumulative = "cumulative_" + field
+        if cumulative in frame.columns and frame[cumulative].notna().any():
+            data[field] = frame[cumulative]
+        elif field in frame.columns and frame[field].notna().any():
+            data[field] = frame[field].fillna(0.0).cumsum()
+    if not data:
+        return None
+    result = pd.DataFrame({"timestamp": frame["timestamp"]})
+    for field, values in data.items():
+        result[field] = values
+    return result
+
+
+def _cumulative_value(frame: pd.DataFrame, field: str):
+    cumulative = "cumulative_" + field
+    if cumulative in frame.columns and frame[cumulative].notna().any():
+        return frame[cumulative].dropna().iloc[-1]
+    if field in frame.columns:
+        return frame[field].fillna(0.0).sum()
+    return None
+
+
 def _frame(rows: list[dict]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
@@ -226,7 +252,7 @@ def render_sidebar(client: ApiClient, channels: list[str]
         stop = st.button("■ 停止监测", width="stretch")
     if start:
         try:
-            client.start_monitor(directory, st.session_state.get("channel", channels[0]))
+            client.start_monitor(directory)
             st.sidebar.success("监测已启动")
             st.session_state.pop("dir_listing", None)
             st.rerun()
@@ -619,17 +645,39 @@ def render_history(client: ApiClient, channel: str,
 
     total = int(payload.get("total", len(frame)))
     pages = max(1, (total + int(limit) - 1) // int(limit))
+    has_adjusted = (
+        "laeq_adjusted" in frame.columns
+        and frame["laeq_adjusted"].notna().any())
+    lambda_text = ""
+    if aggregate == "minute" and payload.get("kurtosis_lambda") is not None:
+        lambda_text = f"；峰度校正 λ={float(payload['kurtosis_lambda']):g}"
     st.caption(
         f"共 {total} 条；第 {page}/{pages} 页；时间按 {TZ} 显示；"
-        f"聚合={'分钟' if aggregate == 'minute' else '10 s'}")
-    c = st.columns(4)
-    c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
-    c[1].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-    c[2].metric("最大 LCpeak", fmt(frame["lcpeak"].max() if "lcpeak" in frame else None))
-    c[3].metric("NIOSH 累计", fmt(frame["dose_niosh"].fillna(0).sum(), "%", 3))
+        f"聚合={'分钟' if aggregate == 'minute' else '10 s'}{lambda_text}")
+    if has_adjusted:
+        c = st.columns(5)
+        c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
+        c[1].metric("平均 LAeq（校正）",
+                    fmt(energy_mean(frame["laeq_adjusted"])))
+        c[2].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
+        c[3].metric("NIOSH 累计",
+                    fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
+        c[4].metric("NIOSH 累计（校正）",
+                    fmt(_cumulative_value(frame, "dose_niosh_adjusted"), "%", 3))
+    else:
+        c = st.columns(4)
+        c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
+        c[1].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
+        c[2].metric("最大 LCpeak", fmt(frame["lcpeak"].max() if "lcpeak" in frame else None))
+        c[3].metric("NIOSH 累计",
+                    fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
 
-    fig = px.line(frame, x="timestamp", y=["laeq", "lceq", "laf", "las"],
-                  labels={"value": "dB", "variable": "指标"},
+    y_cols = ["laeq", "lceq", "laf", "las"]
+    if has_adjusted:
+        y_cols.insert(1, "laeq_adjusted")
+    fig = px.line(frame, x="timestamp", y=y_cols,
+                  labels={"value": "dB", "variable": "指标",
+                          "laeq_adjusted": "LAeq (校正)"},
                   title="声级时间历程")
     st.plotly_chart(fig, width="stretch")
 
@@ -640,16 +688,26 @@ def render_history(client: ApiClient, channel: str,
                       title="峰值时间历程")
         st.plotly_chart(fig, width="stretch")
     with c[1]:
-        dose_cols = [col for col in ("dose_niosh", "dose_osha_pel",
-                                     "dose_osha_hca", "dose_eu_iso")
-                     if col in frame and frame[col].notna().any()]
-        if dose_cols:
-            cumulative = frame[["timestamp"] + dose_cols].copy()
-            for col in dose_cols:
-                cumulative[col] = cumulative[col].fillna(0).cumsum()
+        dose_fields = ["dose_niosh", "dose_osha_pel",
+                       "dose_osha_hca", "dose_eu_iso"]
+        cumulative = _cumulative_dose_frame(frame, dose_fields)
+        if cumulative is not None:
+            dose_cols = [col for col in dose_fields if col in cumulative]
             fig = px.line(cumulative, x="timestamp", y=dose_cols,
                           labels={"value": "累计剂量 (%)", "variable": "标准"},
                           title="累计剂量")
+            st.plotly_chart(fig, width="stretch")
+
+    if has_adjusted:
+        adjusted_fields = ["dose_niosh_adjusted", "dose_osha_pel_adjusted",
+                           "dose_osha_hca_adjusted", "dose_eu_iso_adjusted"]
+        adjusted_cumulative = _cumulative_dose_frame(frame, adjusted_fields)
+        if adjusted_cumulative is not None:
+            cols = [col for col in adjusted_fields
+                    if col in adjusted_cumulative]
+            fig = px.line(adjusted_cumulative, x="timestamp", y=cols,
+                          labels={"value": "累计剂量 (%)", "variable": "标准"},
+                          title="峰度校正后累计剂量")
             st.plotly_chart(fig, width="stretch")
 
     spectrum = _spectrum_frame(frame)
@@ -820,20 +878,41 @@ def render_sessions(client: ApiClient, channel: str) -> None:
     st.json(selected_info)
 
     try:
-        metrics = client.session_metrics(selected, channel, limit=1000)
+        metrics = client.session_metrics(selected, channel, limit=1000,
+                                         aggregate="minute")
     except Exception as exc:
         st.warning(f"会话时序数据不可用：{exc}")
         metrics = []
     frame = _frame(metrics)
     if not frame.empty:
-        c = st.columns(4)
-        c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
-        c[1].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-        c[2].metric("NIOSH 累计", fmt(frame["dose_niosh"].fillna(0).sum(), "%", 3))
-        c[3].metric("记录数", f"{len(frame)}")
-        st.markdown("**会话时间历程**")
-        fig = px.line(frame, x="timestamp", y=["laeq", "lceq", "laf", "las"],
-                      labels={"value": "dB", "variable": "指标"},
+        has_adjusted = (
+            "laeq_adjusted" in frame.columns
+            and frame["laeq_adjusted"].notna().any())
+        if has_adjusted:
+            c = st.columns(5)
+            c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
+            c[1].metric("平均 LAeq（校正）",
+                        fmt(energy_mean(frame["laeq_adjusted"])))
+            c[2].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
+            c[3].metric("NIOSH 累计",
+                        fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
+            c[4].metric("NIOSH 累计（校正）",
+                        fmt(_cumulative_value(frame, "dose_niosh_adjusted"),
+                            "%", 3))
+        else:
+            c = st.columns(4)
+            c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
+            c[1].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
+            c[2].metric("NIOSH 累计",
+                        fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
+            c[3].metric("分钟记录", f"{len(frame)}")
+        y_cols = ["laeq", "lceq", "laf", "las"]
+        if has_adjusted:
+            y_cols.insert(1, "laeq_adjusted")
+        st.markdown("**会话时间历程（按分钟）**")
+        fig = px.line(frame, x="timestamp", y=y_cols,
+                      labels={"value": "dB", "variable": "指标",
+                              "laeq_adjusted": "LAeq (校正)"},
                       title="会话声级")
         st.plotly_chart(fig, width="stretch")
         c = st.columns(2)
@@ -843,16 +922,29 @@ def render_sessions(client: ApiClient, channel: str) -> None:
                           title="会话峰值")
             st.plotly_chart(fig, width="stretch")
         with c[1]:
-            dose_cols = [col for col in ("dose_niosh", "dose_osha_pel",
-                                         "dose_osha_hca", "dose_eu_iso")
-                         if col in frame and frame[col].notna().any()]
-            if dose_cols:
-                cumulative = frame[["timestamp"] + dose_cols].copy()
-                for col in dose_cols:
-                    cumulative[col] = cumulative[col].fillna(0).cumsum()
+            dose_fields = ["dose_niosh", "dose_osha_pel",
+                           "dose_osha_hca", "dose_eu_iso"]
+            cumulative = _cumulative_dose_frame(frame, dose_fields)
+            if cumulative is not None:
+                dose_cols = [col for col in dose_fields
+                             if col in cumulative]
                 fig = px.line(cumulative, x="timestamp", y=dose_cols,
                               labels={"value": "累计剂量 (%)", "variable": "标准"},
                               title="会话累计剂量")
+                st.plotly_chart(fig, width="stretch")
+        if has_adjusted:
+            adjusted_fields = [
+                "dose_niosh_adjusted", "dose_osha_pel_adjusted",
+                "dose_osha_hca_adjusted", "dose_eu_iso_adjusted"]
+            adjusted_cumulative = _cumulative_dose_frame(
+                frame, adjusted_fields)
+            if adjusted_cumulative is not None:
+                cols = [col for col in adjusted_fields
+                        if col in adjusted_cumulative]
+                fig = px.line(adjusted_cumulative, x="timestamp", y=cols,
+                              labels={"value": "累计剂量 (%)",
+                                      "variable": "标准"},
+                              title="会话峰度校正后累计剂量")
                 st.plotly_chart(fig, width="stretch")
     else:
         st.info("该会话暂无时序数据")

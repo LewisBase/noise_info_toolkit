@@ -58,11 +58,8 @@ class ApiClient:
     def monitor_config(self) -> dict:
         return self._get("/api/v1/monitor/config")
 
-    def start_monitor(self, watch_directory: str,
-                      channel: str | None = None) -> dict:
+    def start_monitor(self, watch_directory: str) -> dict:
         payload = {"watch_directory": watch_directory}
-        if channel:
-            payload["channel"] = channel
         return self._request("POST", "/api/v1/monitor/start", json=payload)
 
     def stop_monitor(self) -> dict:
@@ -155,9 +152,11 @@ class ApiClient:
         return self._request("POST", f"/api/v1/sessions/{session_id}/stop")
 
     def session_metrics(self, session_id: str, channel: str,
-                        limit: int = 1000) -> list[dict]:
+                        limit: int = 1000,
+                        aggregate: str = "raw") -> list[dict]:
         return self._get(f"/api/v1/sessions/{session_id}/metrics",
-                         channel=channel, limit=limit).get("items", [])
+                         channel=channel, limit=limit,
+                         aggregate=aggregate).get("items", [])
 
     def events(self, session_id: str, channel: str | None = None,
                limit: int = 100) -> list[dict]:

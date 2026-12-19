@@ -90,6 +90,10 @@ FIELDS: tuple[dict[str, Any], ...] = (
      "label": "兜底全量扫描间隔 (s)", "kind": "float", "group": "处理",
      "default": 300.0,
      "hint": "即使 watchdog 正常也定期重扫，补漏并重试队列溢出文件"},
+    {"key": "kurtosis_lambda", "env": "NIT_KURTOSIS_LAMBDA",
+     "label": "峰度校正系数 λ", "kind": "float", "group": "处理",
+     "default": 5.4,
+     "hint": "分段校正：LAeq' = LAeq + λ·log10(β/3)；论文默认 5.4"},
     {"key": "tdms_fallback_fs", "env": "NIT_TDMS_FALLBACK_FS", "label": "TDMS 回退采样率",
      "kind": "int", "group": "处理", "default": 48000,
      "hint": "文件缺少采样率属性时使用"},
@@ -281,6 +285,8 @@ def validate_values(values: dict[str, Any]) -> list[str]:
         errors.append("TDMS 回退采样率必须大于 0")
     if values.get("band_order", 0) < 1:
         errors.append("倍频程滤波器阶数必须 >= 1")
+    if values.get("kurtosis_lambda", 0) < 0:
+        errors.append("峰度校正系数 λ 不能为负数")
     if values.get("max_file_bytes", 0) <= 0:
         errors.append("最大文件字节数必须大于 0")
     if not values.get("timezone"):

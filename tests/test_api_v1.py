@@ -6,11 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.app import create_app
 from app.config import Settings
 from app.domain.calibration import Calibration
+from app.domain.dose import calculate_dose_increment
+from app.domain.metrics import Metrics
 from app.dsp.filters import design_bands, design_weighting
 from app.dsp.processor import QCThresholds, StreamingNoiseProcessor
 
@@ -116,3 +119,59 @@ def test_history_minute_aggregation_streams_beyond_10k_rows(
         assert payload["count"] == 50
         assert payload["items"][0]["timestamp_utc"].startswith(
             "2026-01-01T00:00:00")
+
+
+def test_history_minute_returns_kurtosis_adjusted_laeq_and_dose(
+        tmp_path: Path) -> None:
+    import math
+
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        repo = app.state.repo
+        session_id = repo.create_session("CH1")
+        metrics = Metrics(
+            timestamp_utc=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            duration_s=60.0, laeq=90.0, channel="CH1", calibrated=True,
+            n_samples=100, s1=0.0, s2=100.0, s3=0.0, s4=1000.0)
+        repo.insert_time_history(session_id, metrics)
+
+        response = client.get("/api/v1/metrics/history", params={
+            "channel": "CH1", "aggregate": "minute",
+            "start": "2025-12-31T00:00:00+00:00",
+            "end": "2026-01-02T00:00:00+00:00",
+        })
+        payload = response.json()
+        item = payload["items"][0]
+        expected_adjustment = 5.4 * math.log10(10.0 / 3.0)
+        assert payload["kurtosis_lambda"] == 5.4
+        assert item["beta_kurtosis"] == pytest.approx(10.0)
+        assert item["laeq_adjusted"] == pytest.approx(
+            90.0 + expected_adjustment)
+        assert item["dose_niosh_adjusted"] == pytest.approx(
+            calculate_dose_increment(90.0 + expected_adjustment, 60.0,
+                                     "NIOSH"))
+        assert item["cumulative_dose_niosh_adjusted"] == pytest.approx(
+            item["dose_niosh_adjusted"])
+
+        session = client.get(
+            f"/api/v1/sessions/{session_id}/metrics",
+            params={"channel": "CH1", "aggregate": "minute"})
+        assert session.status_code == 200
+        assert session.json()["items"][0]["laeq_adjusted"] == pytest.approx(
+            90.0 + expected_adjustment)
+
+
+def test_calibration_endpoint_requeues_quarantined(
+        tmp_path: Path, monkeypatch) -> None:
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        calls = []
+        monkeypatch.setattr(
+            app.state.service, "requeue_quarantined",
+            lambda: calls.append(True) or 2)
+        response = client.post("/api/v1/calibrations", json={
+            "name": "cal-94", "unit": "Pa", "calibrated": True,
+        })
+        assert response.status_code == 200
+        assert response.json()["requeued_files"] == 2
+        assert calls

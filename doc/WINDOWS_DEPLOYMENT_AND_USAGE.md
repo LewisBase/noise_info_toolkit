@@ -194,6 +194,7 @@ NIT_ALLOWED_WATCH_ROOTS=["D:/NoiseData"]
 NIT_RETENTION_MODE=debug
 NIT_RETENTION_DRY_RUN=true
 NIT_AUTO_EXPORT_ON_STOP=true
+NIT_KURTOSIS_LAMBDA=5.4
 ```
 
 ### 6.1 关键配置说明
@@ -212,7 +213,11 @@ NIT_AUTO_EXPORT_ON_STOP=true
 | `NIT_RETENTION_MODE` | `debug` 不删除；`production` 才可能移动源文件 |
 | `NIT_RETENTION_DRY_RUN` | production 下先 true 预览 |
 | `NIT_AUTO_EXPORT_ON_STOP` | 停止监测后在后台导出 CSV（不阻塞停止请求） |
+| `NIT_KURTOSIS_LAMBDA` | 峰度分段校正系数 λ，默认 5.4（论文 segmented adjustment；公式见 [KURTOSIS_ADJUSTMENT.md](KURTOSIS_ADJUSTMENT.md)） |
 | `NIT_RESCAN_INTERVAL_S` | 即使 watchdog 正常也定期重扫的间隔（秒），默认 300；用于补漏和重试队列溢出文件 |
+| `NIT_REQUIRE_CALIBRATION` | true 时未校准文件进入 quarantined，不生成测量/剂量结果；登记校准后自动重试 |
+| `NIT_MAX_FILE_BYTES` | 超过该字节数的 TDMS 不处理，进入 quarantined |
+| `NIT_EVENT_RETENTION_DAYS` | production 模式下事件音频超过该天数后移入 trash（debug 永不删除） |
 | `NIT_BACKEND_URL` | Streamlit 访问的后端地址 |
 | `NIT_CORS_ORIGINS` | SSE 允许的浏览器来源，默认 `["http://127.0.0.1:8501","http://localhost:8501"]`；LAN 访问需加对应 origin |
 | `NIT_TDMS_FALLBACK_FS` | TDMS 缺少 `wf_increment`/`SampleRate` 时的采样率，默认 48000；必须与录音软件一致 |

@@ -78,6 +78,12 @@ def test_validate_rejects_nonpositive_rescan_interval(tmp_path: Path) -> None:
                for item in cfg.validate_values(values))
 
 
+def test_validate_rejects_negative_kurtosis_lambda(tmp_path: Path) -> None:
+    values = cfg.sample_values(tmp_path)
+    values["kurtosis_lambda"] = -1
+    assert any("峰度校正系数" in item for item in cfg.validate_values(values))
+
+
 def test_valid_defaults_pass(tmp_path: Path) -> None:
     assert cfg.validate_values(cfg.sample_values(tmp_path)) == []
 

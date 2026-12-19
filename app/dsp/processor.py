@@ -16,6 +16,7 @@ from scipy.signal import lfilter, sosfilt
 
 from app.domain.calibration import Calibration
 from app.domain.dose import DoseStandard, calculate_dose_increment
+from app.domain.kurtosis import kurtosis_from_moments
 from app.domain.metrics import BAND_COUNT, FreqBandMoments, Metrics
 from app.dsp.filters import BandDesign, WeightingDesign
 
@@ -37,19 +38,6 @@ def peak_to_db(peak: float, reference_pressure: float = 20e-6) -> Optional[float
     if not np.isfinite(peak) or peak <= 0.0:
         return None
     return float(20.0 * np.log10(peak / reference_pressure))
-
-
-def kurtosis_from_moments(n: int, s1: float, s2: float,
-                          s3: float, s4: float) -> Optional[float]:
-    if n < 2 or not all(np.isfinite(v) for v in (s1, s2, s3, s4)):
-        return None
-    mu = s1 / n
-    m2 = s2 / n - mu * mu
-    if not np.isfinite(m2) or m2 <= 1e-30:
-        return None
-    m4 = s4 / n - 4.0 * mu * s3 / n + 6.0 * mu * mu * s2 / n - 3.0 * mu ** 4
-    beta = m4 / (m2 * m2)
-    return float(beta) if np.isfinite(beta) and beta >= 0.0 else None
 
 
 class SosChain:

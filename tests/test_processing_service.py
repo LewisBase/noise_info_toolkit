@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from app.config import Settings
+from app.domain.calibration import Calibration
 import app.services.processing_service as processing_module
 from app.services.processing_service import ProcessingService, wait_stable
 from app.storage import Database
@@ -24,12 +25,12 @@ def _tdms_writer():
     return ChannelObject, TdmsWriter
 
 
-def _settings(tmp_path: Path) -> Settings:
+def _settings(tmp_path: Path, **kwargs) -> Settings:
     return Settings(
         watch_dir=tmp_path / "audio", db_path=tmp_path / "db" / "noise.db",
         log_dir=tmp_path / "log", event_dir=tmp_path / "events",
         temp_dir=tmp_path / "temp", trash_dir=tmp_path / "trash",
-        retention_mode="debug",
+        retention_mode="debug", **kwargs,
     )
 
 
@@ -262,4 +263,128 @@ def test_queue_overflow_is_logged_and_retried(
     assert service._enqueue(second) is True
     assert second in service._known_files
     service.stop()
+    db.close()
+
+
+def test_require_calibration_quarantines_uncalibrated_file(
+        tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path, require_calibration=True)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    path = settings.watch_dir / "CH1_uncal.tdms"
+    path.write_bytes(b"x")
+    opened = []
+
+    class FakeSource:
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+            opened.append(self)
+
+        def calibration(self):
+            return Calibration.uncalibrated()
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(processing_module, "TdmsChannelSource", FakeSource)
+    service._process_channel(path, "CH1", "Microphone")
+
+    jobs = service.repo.list_jobs(status="quarantined")
+    assert len(jobs) == 1
+    assert "calibration required" in (jobs[0]["last_error"] or "")
+    assert service.repo.count_time_history("CH1") == 0
+    assert service.repo.list_sessions() == []
+    assert opened and opened[0].closed is True
+    events = service.repo.list_system_events(limit=5)
+    assert any(item["code"] == "calibration_required" for item in events)
+    db.close()
+
+
+def test_oversized_file_is_quarantined_before_opening(
+        tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path, max_file_bytes=1,
+                         require_calibration=False)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    path = settings.watch_dir / "CH1_big.tdms"
+    path.write_bytes(b"123")
+
+    def fail_open(*args, **kwargs):
+        raise AssertionError("oversized file must not be opened")
+
+    monkeypatch.setattr(processing_module, "TdmsChannelSource", fail_open)
+    service._process_channel(path, "CH1", "Microphone")
+
+    jobs = service.repo.list_jobs(status="quarantined")
+    assert len(jobs) == 1
+    assert "max_file_bytes" in (jobs[0]["last_error"] or "")
+    assert service.repo.list_sessions() == []
+    db.close()
+
+
+def test_requeue_quarantined_enqueues_file(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    path = settings.watch_dir / "CH1_requeue.tdms"
+    path.write_bytes(b"x")
+    stat = path.stat()
+    job = service.repo.get_or_create_job(
+        file_path=str(path), channel="CH1",
+        file_size=stat.st_size, file_mtime_ns=stat.st_mtime_ns)
+    service.repo.mark_job(job["id"], "quarantined", "calibration required")
+
+    class AliveWorker:
+        def is_alive(self):
+            return True
+
+    service._started = True
+    service._worker = AliveWorker()
+    assert service.requeue_quarantined() == 1
+    assert service._queue.get_nowait() == path
+    db.close()
+
+
+def test_calibrated_file_passes_requirement(
+        tmp_path: Path, monkeypatch) -> None:
+    settings = _settings(tmp_path, require_calibration=True)
+    db = Database(settings.db_path)
+    service = ProcessingService(settings, db)
+    path = settings.watch_dir / "CH1_calibrated.tdms"
+    path.write_bytes(b"x")
+    opened = []
+
+    class FakeSource:
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+            self.fs = 8000
+            self.channel_name = "Microphone"
+            opened.append(self)
+
+        def calibration(self):
+            return Calibration.pa()
+
+        def close(self):
+            self.closed = True
+
+    class FakeResult:
+        metrics = []
+        events = []
+        summary = None
+        capture = None
+        sample_rate = 8000
+
+    def fake_process(source, *args, **kwargs):
+        source.close()
+        return FakeResult()
+
+    monkeypatch.setattr(processing_module, "TdmsChannelSource", FakeSource)
+    monkeypatch.setattr(processing_module, "process_tdms_file",
+                        lambda *args, **kwargs: fake_process(
+                            kwargs["source"]))
+    service._process_channel(path, "CH1", "Microphone")
+
+    assert service.repo.list_jobs(status="done")
+    assert service.repo.list_sessions()
+    assert opened and opened[0].closed is True
     db.close()

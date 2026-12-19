@@ -10,6 +10,8 @@ events_<channel>_YYYYmmdd_HHMMSS.csv
 
 导出在后台线程执行，停止请求不会等待导出完成；可用 `GET /api/v1/export/status` 查看进度和结果路径。导出采用逐行流式写入，避免大数据库导出时占用过多内存。
 
+> 这里的 CSV 是 10 s 原始 `time_history` 记录，不包含按分钟计算的峰度校正字段；校正后的分钟 LAeq、校正后剂量及累计剂量由历史接口按 `aggregate=minute` 计算。
+
 ---
 
 ## 1. `results_*.csv`：10 s 明细

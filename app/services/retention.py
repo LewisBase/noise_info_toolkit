@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Source-audio retention policy.
+"""Source-audio and event-audio retention policy.
 
 Debug is the default and never deletes anything.  Production deletion is
-guarded by dry-run, grace period, verified event audio, file identity checks
+guarded by dry-run, grace periods, verified event audio, file identity checks
 and an audit trail.
 """
 from __future__ import annotations
@@ -28,6 +28,15 @@ class SourceJob:
 
 
 @dataclass(frozen=True)
+class EventAudioJob:
+    event_id: str
+    audio_path: Path
+    event_start_utc: datetime
+    retention_state: str = "retained"
+    audio_bytes: int = 0
+
+
+@dataclass(frozen=True)
 class RetentionPolicy:
     mode: str = "debug"                 # debug | production
     delete_source_after_days: float = 7.0
@@ -40,6 +49,8 @@ class RetentionPolicy:
             raise ValueError("mode must be debug or production")
         if self.delete_source_after_days < 0:
             raise ValueError("delete_source_after_days must be >= 0")
+        if self.event_retention_days < 0:
+            raise ValueError("event_retention_days must be >= 0")
 
 
 @dataclass(frozen=True)
@@ -61,6 +72,17 @@ class RetentionReport:
     deleted: int = 0
     skipped: int = 0
     deleted_jobs: list[str] = field(default_factory=list)
+    audit: list[AuditEntry] = field(default_factory=list)
+
+
+@dataclass
+class EventRetentionReport:
+    mode: str
+    dry_run: bool
+    candidates: int = 0
+    deleted: int = 0
+    skipped: int = 0
+    deleted_events: list[str] = field(default_factory=list)
     audit: list[AuditEntry] = field(default_factory=list)
 
 
@@ -90,6 +112,28 @@ def can_delete_source(job: SourceJob, now: datetime,
     if policy.mode != "production":
         return False, "debug_mode"
     return source_eligible(job, now, policy)
+
+
+def event_audio_eligible(event: EventAudioJob, now: datetime,
+                         policy: RetentionPolicy) -> tuple[bool, str]:
+    """Eligibility of one event audio clip for the event retention window."""
+    if event.retention_state in ("trashed", "deleted", "active"):
+        return False, f"retention_state_{event.retention_state}"
+    if not event.audio_path.is_file():
+        return False, "file_missing"
+    if event.event_start_utc.tzinfo is None:
+        return False, "naive_timestamp"
+    age = now - event.event_start_utc
+    if age < timedelta(days=policy.event_retention_days):
+        return False, "retention_period"
+    return True, "eligible"
+
+
+def can_delete_event_audio(event: EventAudioJob, now: datetime,
+                           policy: RetentionPolicy) -> tuple[bool, str]:
+    if policy.mode != "production":
+        return False, "debug_mode"
+    return event_audio_eligible(event, now, policy)
 
 
 class RetentionService:
@@ -153,6 +197,50 @@ class RetentionService:
             report.deleted_jobs.append(job.id)
             self._record(job.file_path, "trash", reason,
                          False, job.file_size)
+        return report
+
+    def run_events(self, events: Iterable[EventAudioJob],
+                   now: datetime | None = None,
+                   dry_run: bool | None = None) -> EventRetentionReport:
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+
+        if self.policy.mode == "debug":
+            report = EventRetentionReport(mode="debug", dry_run=True)
+            for event in events:
+                eligible, reason = event_audio_eligible(event, now, self.policy)
+                if eligible:
+                    report.candidates += 1
+                    self._record(event.audio_path, "preview", reason,
+                                 True, event.audio_bytes)
+            return report
+
+        dry = self.policy.dry_run if dry_run is None else bool(dry_run)
+        report = EventRetentionReport(mode="production", dry_run=dry)
+        for event in events:
+            eligible, reason = can_delete_event_audio(event, now, self.policy)
+            if not eligible:
+                report.skipped += 1
+                self._record(event.audio_path, "skip", reason,
+                             dry, event.audio_bytes)
+                continue
+            report.candidates += 1
+            if dry:
+                self._record(event.audio_path, "preview", reason,
+                             True, event.audio_bytes)
+                continue
+            try:
+                self._move_to_trash(event.audio_path)
+            except OSError as exc:
+                report.skipped += 1
+                self._record(event.audio_path, "skip",
+                             f"move_failed:{exc}", False, event.audio_bytes)
+                continue
+            report.deleted += 1
+            report.deleted_events.append(event.event_id)
+            self._record(event.audio_path, "trash", reason,
+                         False, event.audio_bytes)
         return report
 
     def _move_to_trash(self, source: Path) -> Path:
