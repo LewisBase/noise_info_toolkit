@@ -143,7 +143,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.service.stop(timeout=30)
             db.close()
 
-    app = FastAPI(title="Noise Info Toolkit API", version="2.0.0",
+    app = FastAPI(title="Noise Info Toolkit API", version="2.0.1",
                   lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
