@@ -61,7 +61,7 @@ foreach ($item in @("app", "deploy", "doc", "tools")) {
     Copy-Item (Join-Path $SourceDir $item) $OutputDir -Recurse -Force
   }
 }
-foreach ($file in @("pyproject.toml", "uv.lock", "RELEASE_NOTES.md", "RELEASING.md", ".env.example", "README.md")) {
+foreach ($file in @("LICENSE", "NOTICE", "pyproject.toml", "uv.lock", "RELEASE_NOTES.md", "RELEASING.md", ".env.example", "README.md")) {
   if (Test-Path (Join-Path $SourceDir $file)) {
     Copy-Item (Join-Path $SourceDir $file) $OutputDir -Force
   }

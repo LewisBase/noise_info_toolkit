@@ -88,14 +88,42 @@ jobs:
           if (-not (Test-Path "assets\NoiseToolkit-Setup-$env:VERSION.exe")) { throw "Missing installer" }
           7z a -tzip "assets\NoiseToolkit-$env:VERSION-win-x64.zip" ".\dist\portable"
           if ($LASTEXITCODE -ne 0) { throw "Portable archive failed" }
+      - name: Test portable archive and installed runtime
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          7z t "assets\NoiseToolkit-$env:VERSION-win-x64.zip" -bso0
+          if ($LASTEXITCODE -ne 0) { throw "Portable ZIP verification failed" }
+          $target = Join-Path $env:RUNNER_TEMP "NoiseToolkit-Smoke"
+          $argsInstall = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/DIR=$target")
+          $installer = "assets\NoiseToolkit-Setup-$env:VERSION.exe"
+          $install = Start-Process $installer -ArgumentList $argsInstall -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Silent installation failed: $($install.ExitCode)" }
+          foreach ($item in @("LICENSE", "NOTICE", "NoiseToolkit.exe", "pyproject.toml")) {
+            if ((Get-FileHash "$target\$item").Hash -ne (Get-FileHash "dist\portable\$item").Hash) {
+              throw "Installed file differs from portable copy: $item"
+            }
+          }
+          Push-Location $target
+          try {
+            & ".\runtime\python.exe" -c "import os, app, streamlit, nptdms, soundfile, scipy; from pathlib import Path; assert Path(app.__file__).resolve().parents[1] == Path.cwd(); assert app.__version__ == os.environ['VERSION']; print('Installed runtime OK', app.__version__)"
+            if ($LASTEXITCODE -ne 0) { throw "Installed runtime failed" }
+          } finally {
+            Pop-Location
+          }
+          $uninstaller = (Get-ChildItem "$target\unins*.exe" | Select-Object -First 1).FullName
+          $remove = Start-Process $uninstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
+          if ($remove.ExitCode -ne 0 -or (Test-Path "$target\NoiseToolkit.exe")) { throw "Uninstall failed" }
       - name: Record provenance and checksums
         shell: bash
         run: |
           git archive --format=zip --prefix="noise_info_toolkit-$VERSION/" --output="assets/noise_info_toolkit-$VERSION-source.zip" HEAD
-          cp RELEASE_NOTES.md RELEASING.md assets/
+          cp LICENSE NOTICE RELEASE_NOTES.md RELEASING.md assets/
           cd assets
-          printf 'commit=%s\nversion=%s\ntests=Linux and Windows, Python 3.11\n' "$GITHUB_SHA" "$VERSION" > BUILD.txt
+          printf 'commit=%s\nversion=%s\ntests=Linux and Windows, Python 3.11, ZIP integrity, silent install and uninstall\n' "$GITHUB_SHA" "$VERSION" > BUILD.txt
           sha256sum ./* > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ env.VERSION }}
