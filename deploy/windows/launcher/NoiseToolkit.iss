@@ -1,5 +1,7 @@
 #define MyAppName "Noise Toolkit"
-#define MyAppVersion "2.0.0-rc6"
+#ifndef MyAppVersion
+  #error "Pass /DMyAppVersion=<version from pyproject.toml> to ISCC"
+#endif
 #define MyAppPublisher "Noise Toolkit"
 #define MyAppExeName "NoiseToolkit.exe"
 
@@ -20,7 +22,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]

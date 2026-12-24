@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Iterable, Mapping, Optional
 
-import numpy as np
+from app.domain.energy import Energy
 
 BAND_ORDER = ("63Hz", "125Hz", "250Hz", "500Hz", "1kHz",
               "2kHz", "4kHz", "8kHz", "16kHz")
@@ -23,11 +23,17 @@ def fmt(value, unit: str = "dB", digits: int = 1) -> str:
     return f"{number:.{digits}f} {unit}"
 
 
-def energy_mean(values: Iterable[Optional[float]]) -> Optional[float]:
-    valid = [float(v) for v in values if v is not None and np.isfinite(v)]
-    if not valid:
-        return None
-    return float(10.0 * np.log10(np.mean(10.0 ** (np.asarray(valid) / 10.0))))
+def energy_mean(values: Iterable[Optional[float]],
+                durations: Iterable[float] | None = None) -> Optional[float]:
+    """Equal windows by default. Null without measurement metadata stays unknown."""
+    acc = Energy()
+    if durations is None:
+        for value in values:
+            acc.add(value, 1.0)
+    else:
+        for value, seconds in zip(values, durations, strict=True):
+            acc.add(value, seconds)
+    return acc.level
 
 
 def band_series(freq_spl: Mapping[str, float] | None) -> tuple[list[str], list]:

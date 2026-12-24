@@ -26,8 +26,8 @@ if (-not $uv) {
 if (-not (Test-Path "$SourceDir\pyproject.toml")) {
   throw "SourceDir does not contain pyproject.toml: $SourceDir"
 }
-if (-not (Test-Path "$SourceDir\requirements-field.txt")) {
-  throw "SourceDir does not contain requirements-field.txt: $SourceDir"
+if (-not (Test-Path "$SourceDir\uv.lock")) {
+  throw "SourceDir does not contain uv.lock: $SourceDir"
 }
 if (-not (Test-Path $PythonEmbedZip)) {
   throw "Windows embeddable Python zip not found: $PythonEmbedZip"
@@ -61,7 +61,7 @@ foreach ($item in @("app", "deploy", "doc", "tools")) {
     Copy-Item (Join-Path $SourceDir $item) $OutputDir -Recurse -Force
   }
 }
-foreach ($file in @("pyproject.toml", "uv.lock", "requirements-field.txt", ".env.example", "README.md")) {
+foreach ($file in @("pyproject.toml", "uv.lock", "RELEASE_NOTES.md", "RELEASING.md", ".env.example", "README.md")) {
   if (Test-Path (Join-Path $SourceDir $file)) {
     Copy-Item (Join-Path $SourceDir $file) $OutputDir -Force
   }
@@ -98,21 +98,24 @@ Set-Content -Path "$OutputDir\runtime\sitecustomize.py" -Value $sitecustomize -E
 $site = "$OutputDir\runtime\Lib\site-packages"
 New-Item -ItemType Directory -Force $site | Out-Null
 Write-Host "Installing runtime packages into $site"
+& $uv export --project $SourceDir --locked --no-dev --no-emit-project `
+  --format requirements-txt --output-file "$OutputDir\requirements-field.txt" --no-header > $null
+if ($LASTEXITCODE -ne 0) { throw "uv.lock is missing or out of date" }
 # --python pins resolution to the embedded 3.11 interpreter, so cp311 wheels
 # are selected even when the build machine also has other Python versions.
 & $uv pip install --target $site --python "$OutputDir\runtime\python.exe" `
-  --link-mode copy -r "$SourceDir\requirements-field.txt"
+  --link-mode copy --only-binary :all: --require-hashes -r "$OutputDir\requirements-field.txt"
 if ($LASTEXITCODE -ne 0) { throw "uv pip install failed" }
 
 if (-not $SkipSmoke) {
   Write-Host "Smoke-testing the portable runtime"
-  & "$OutputDir\runtime\python.exe" -c "import fastapi, uvicorn, streamlit, nptdms, soundfile, numpy, scipy, pandas, sqlalchemy; print('runtime imports ok')"
+  & "$OutputDir\runtime\python.exe" -c "from app import __version__; print(__version__); import fastapi, uvicorn, streamlit, nptdms, soundfile, numpy, scipy, pandas, sqlalchemy; print('runtime imports ok')"
   if ($LASTEXITCODE -ne 0) { throw "portable runtime import smoke test failed" }
 }
 
 if (-not $SkipLauncherBuild) {
   Write-Host "Building NoiseToolkit.exe (launcher only; Streamlit stays external)"
-  & $pyExe @pyArgs -m pip install --upgrade pyinstaller
+  & $pyExe @pyArgs -m pip install pyinstaller==6.16.0
   if ($LASTEXITCODE -ne 0) { throw "PyInstaller installation failed" }
   $work = Join-Path $env:TEMP ("nit-pyinstaller-" + [guid]::NewGuid().ToString("N"))
   & $pyExe @pyArgs -m PyInstaller --noconfirm --clean --onefile --windowed `

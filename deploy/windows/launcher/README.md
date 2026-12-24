@@ -70,18 +70,14 @@ cd D:\src\noise_info_toolkit
 
 ## 构建安装包
 
-Inno Setup 打开：
+在仓库根目录执行以下命令。构建脚本从锁文件导出带哈希的依赖清单，安装器版本由项目元数据提供。缺少简体中文语言包时使用英文安装界面。
 
-```text
-deploy\windows\launcher\NoiseToolkit.iss
-```
-
-或者命令行：
-
-```powershell
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+~~~powershell
+$version = python tools/release_version.py
+if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" `
   .\deploy\windows\launcher\NoiseToolkit.iss
-```
+~~~
 
 生成的安装包默认安装到：
 

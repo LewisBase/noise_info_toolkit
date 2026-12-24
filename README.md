@@ -1,9 +1,25 @@
 # 个人噪声剂量计数据分析平台 (Noise Info Toolkit)
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688.svg)](https://fastapi.tiangolo.com/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B.svg)](https://streamlit.io/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+## v4.0.0 候选版
+
+[改动和迁移](RELEASE_NOTES.md) · [维护和发布](RELEASING.md) · [C++ 计算库](https://github.com/LewisBase/noise_info_toolkit_gcc)
+
+使用 Python 3.11，在仓库根目录运行以下命令。升级前先备份数据库和原始 TDMS。
+
+~~~bash
+uv sync --locked
+uv run --locked python -m pytest -q tests
+uv run --locked python start_server.py
+# 在另一个终端启动界面
+uv run --locked python -m streamlit run app/web/streamlit_app.py
+~~~
+
+在侧栏选逻辑通道，进入“系统状态”核对校准。有效的 TDMS 自带校准优先。原始数据匹配该通道的记录，没有通道记录时才使用全局备用记录。所有系数均需匹配输入单位。文件详情可查看处理时使用的系数。历史页支持对比通道和导出本页配对数据。侧栏可后台导出全库，单个 CSV 最多 20 万条，导出清单记录各卷行数。
 
 ## 项目简介
 
@@ -11,7 +27,7 @@
 
 **对应设计方案**：`doc/DESIGN_PROPOSAL.md`
 
-> **现场部署重构进行中（2026-11）**：新的 SciPy 流式 DSP、10 s/1 s 窗口、异常前后音频、debug 零删除留存、API v1 与 Streamlit 页面已落地。
+> **早期现场部署文档（2026-11）**：新的 SciPy 流式 DSP、10 s/1 s 窗口、异常前后音频、debug 零删除留存、API v1 与 Streamlit 页面已落地。
 > 请使用 uv + `pyproject.toml`/`uv.lock`、`start_server.py`（新 API）和 `app/web/streamlit_app.py`；
 > 运行说明与已知限制见 [`doc/FIELD_IMPLEMENTATION_STATUS.md`](doc/FIELD_IMPLEMENTATION_STATUS.md)，
 > 完整方案见 [`doc/field_deployment_optimization_plan.md`](doc/field_deployment_optimization_plan.md)。
@@ -161,7 +177,7 @@ TDMS/WAV 文件 → FileMonitor → TimeHistoryProcessor → Database
 ## 快速开始
 
 ### 环境要求
-- Python 3.11+
+- Python 3.11
 - Windows/Linux/macOS
 
 ### 安装依赖

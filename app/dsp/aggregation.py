@@ -6,28 +6,17 @@ from typing import Iterable, Optional, Sequence
 
 import numpy as np
 
-from app.domain.metrics import BAND_COUNT, FreqBandMoments, Metrics
+from app.domain.energy import Energy
+from app.domain.metrics import BAND_COUNT, BAND_NAMES, FreqBandMoments, Metrics
 from app.dsp.processor import kurtosis_from_moments
-
-
-def _power_to_db(power: float, reference_pressure: float = 20e-6) -> Optional[float]:
-    if not np.isfinite(power) or power <= 0:
-        return None
-    return float(10.0 * np.log10(power) - 20.0 * np.log10(reference_pressure))
 
 
 def energy_average(values: Iterable[Optional[float]],
                    weights: Iterable[float]) -> Optional[float]:
-    total_weight = 0.0
-    total_power = 0.0
+    acc = Energy()
     for value, weight in zip(values, weights):
-        if value is None or not np.isfinite(value) or weight <= 0:
-            continue
-        total_power += (10.0 ** (float(value) / 10.0)) * float(weight)
-        total_weight += float(weight)
-    if total_weight <= 0 or total_power <= 0:
-        return None
-    return float(10.0 * np.log10(total_power / total_weight))
+        acc.add(value, weight)
+    return acc.level
 
 
 def _max_optional(values: Iterable[Optional[float]]) -> Optional[float]:
@@ -42,7 +31,9 @@ def aggregate_segments(segments: Sequence[Metrics],
     total_duration = sum(float(s.duration_s) for s in segments)
     if total_duration <= 0:
         raise ValueError("total duration must be positive")
-    weights = [float(s.duration_s) for s in segments]
+    if len({(s.channel, s.calibrated, s.level_unit, s.calibration_id)
+            for s in segments}) != 1:
+        raise ValueError("cannot combine channels, references or calibration versions")
     last = segments[-1]
 
     out = Metrics(
@@ -50,9 +41,20 @@ def aggregate_segments(segments: Sequence[Metrics],
         duration_s=total_duration,
         channel=channel if channel is not None else last.channel,
     )
-    out.laeq = energy_average((s.laeq for s in segments), weights)
-    out.lceq = energy_average((s.lceq for s in segments), weights)
-    out.lzeq = energy_average((s.lzeq for s in segments), weights)
+    out.calibration_id = last.calibration_id
+
+    def average(name: str, index: int | None = None) -> float | None:
+        acc = Energy()
+        for segment in segments:
+            value = getattr(segment, name) if index is None else segment.freq_spl[index]
+            seconds = segment.energy_seconds.get(name, None if segment.valid else 0.0)
+            acc.add(value, segment.duration_s, measured=seconds)
+        out.energy_seconds[name] = acc.seconds
+        return acc.level
+
+    out.laeq = average("laeq")
+    out.lceq = average("lceq")
+    out.lzeq = average("lzeq")
 
     out.lafmax = _max_optional(s.lafmax for s in segments)
     out.lasmax = _max_optional(s.lasmax for s in segments)
@@ -67,10 +69,7 @@ def aggregate_segments(segments: Sequence[Metrics],
     out.lcf = last.lcf
     out.lcs = last.lcs
 
-    out.freq_spl = tuple(
-        energy_average((s.freq_spl[i] for s in segments), weights)
-        for i in range(BAND_COUNT)
-    )
+    out.freq_spl = tuple(average(name, i) for i, name in enumerate(BAND_NAMES))
     out.freq_moments = tuple(
         FreqBandMoments(
             n=sum(s.freq_moments[i].n for s in segments),

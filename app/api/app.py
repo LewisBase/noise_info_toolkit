@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import islice
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -16,6 +17,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import __version__
+from app.domain.energy import summarize
 from app.config import Settings
 from app.logging_config import configure_logging
 from app.domain.calibration import Calibration
@@ -50,11 +53,13 @@ def _restore_watch_dir(repo: Repository, settings: Settings) -> None:
 
 
 class CalibrationCreate(BaseModel):
-    name: str
-    unit: str = "Pa"
-    pa_per_unit: float = 1.0
-    offset_pa: float = 0.0
-    offset_db: float = 0.0
+    name: str = Field(min_length=1, max_length=100, pattern=r"\S")
+    channel: str | None = Field(None, min_length=1, max_length=128, pattern=r"\S")
+    microphone: str | None = Field(None, max_length=128)
+    unit: str = Field("Pa", min_length=1, max_length=32, pattern=r"\S")
+    pa_per_unit: float = Field(1.0, gt=0, allow_inf_nan=False)
+    offset_pa: float = Field(0.0, allow_inf_nan=False)
+    offset_db: float = Field(0.0, allow_inf_nan=False)
     calibrated: bool = True
     certificate: Optional[str] = None
 
@@ -143,7 +148,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.service.stop(timeout=30)
             db.close()
 
-    app = FastAPI(title="Noise Info Toolkit API", version="2.0.1",
+    app = FastAPI(title="Noise Info Toolkit API", version=__version__,
                   lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
@@ -279,6 +284,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def stream(request: Request, channel: str = "CH1",
                      since: Optional[datetime] = None,
                      limit: int = Query(200, ge=1, le=1000),
+                     compare: list[str] | None = Query(None),
                      api_key: Optional[str] = None):
         if _stream_role(api_key) is None:
             raise HTTPException(status_code=401, detail="invalid API key")
@@ -286,12 +292,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422,
                                 detail="since must include timezone")
 
+        selected = {channel, *(compare or [])}
+
         async def events():
             # Give a newly-connected browser the latest row from the current
             # run. SSE only carries events after the connection, so this
             # snapshot avoids an empty ticker after a file was processed.
             recent = repo.list_recent_time_history(
                 channel, limit=limit, recorded_since=since)
+            for name in selected - {channel}:
+                recent.extend(repo.list_recent_time_history(
+                    name, limit=1, recorded_since=since))
             for item in recent:
                 payload = json.dumps({"type": "metric", "item": item},
                                      ensure_ascii=False)
@@ -300,6 +311,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async for item in event_bus.subscribe():
                 if await request.is_disconnected():
                     break
+                kind = item.get("type")
+                source = (item.get("item") or {}).get("channel")
+                if kind == "metric" and source not in selected:
+                    continue
+                if kind == "event" and source != channel:
+                    continue
                 payload = json.dumps(item, ensure_ascii=False)
                 yield f"event: {item.get('type', 'message')}\ndata: {payload}\n\n"
 
@@ -334,10 +351,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if discover:
             # Identify channels before processing by reading only TDMS metadata.
             try:
-                files = sorted(settings.watch_dir.rglob("*.tdms"))[:50]
+                files = islice(settings.watch_dir.rglob("*.tdms"), 50)
                 for path in files:
                     try:
-                        items.update(TdmsChannelSource.list_channels(path))
+                        items.update(name for name, _ in TdmsChannelSource.channel_plan(path))
                     except Exception:
                         continue
             except OSError:
@@ -443,8 +460,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if value is not None and value.tzinfo is None:
                 raise HTTPException(status_code=422,
                                     detail="start/end/recorded_since must include timezone")
-        total = repo.count_time_history(channel, start=start, end=end,
-                                        recorded_since=recorded_since)
+        summary = None
         if aggregate == "minute":
             # Stream all matching windows and aggregate incrementally.  The old
             # implementation only read the first 10000 raw rows, so a 7-day
@@ -455,13 +471,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     recorded_since=recorded_since),
                 kurtosis_lambda=settings.kurtosis_lambda)
             total = len(items)
+            summary = summarize(items)
             items = items[offset:offset + limit]
         else:
+            total = repo.count_time_history(channel, start=start, end=end,
+                                            recorded_since=recorded_since)
             items = repo.list_time_history(
                 channel, start=start, end=end, limit=limit, offset=offset,
                 recorded_since=recorded_since)
         return {"items": items, "count": len(items), "total": total,
-                "limit": limit, "offset": offset, "aggregate": aggregate,
+                "limit": limit, "offset": offset, "aggregate": aggregate, "summary": summary,
                 "kurtosis_lambda": settings.kurtosis_lambda}
 
     @app.get("/api/v1/sessions")
@@ -511,22 +530,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 repo.iter_time_history(channel, session_id=session_id),
                 kurtosis_lambda=settings.kurtosis_lambda)
             total = len(aggregated)
+            summary = summarize(aggregated)
             items = aggregated[offset:offset + limit]
         else:
+            summary = None
             items = repo.list_time_history(
                 channel, limit=limit, offset=offset, session_id=session_id)
             total = repo.count_time_history(channel, session_id=session_id)
         return {"items": items, "count": len(items), "total": total,
-                "limit": limit, "offset": offset, "aggregate": aggregate,
+                "limit": limit, "offset": offset, "aggregate": aggregate, "summary": summary,
                 "kurtosis_lambda": settings.kurtosis_lambda}
 
     @app.get("/api/v1/sessions/{session_id}/events")
     def session_events(session_id: str, channel: str | None = None,
                        limit: int = Query(100, ge=1, le=500),
+                       offset: int = Query(0, ge=0),
                        _: None = Depends(require_operator)):
         items = repo.list_events(session_id=session_id, channel=channel,
-                                 limit=limit)
-        return {"items": items, "count": len(items)}
+                                 limit=limit, offset=offset)
+        return {"items": items, "count": len(items),
+                "total": repo.event_count(session_id, channel)}
 
     @app.post("/api/v1/events/{event_id}/review")
     def review_event(event_id: str, payload: EventReview,
@@ -558,19 +581,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pa_per_unit=payload.pa_per_unit, offset_pa=payload.offset_pa,
             offset_db=payload.offset_db, calibrated=payload.calibrated)
         calibration_id = repo.add_calibration(
-            calibration, payload.name, payload.certificate)
+            calibration, payload.name, payload.certificate,
+            channel=payload.channel, microphone=payload.microphone)
         requeued = 0
         try:
-            requeued = app.state.service.requeue_quarantined()
+            if payload.calibrated:
+                retry = app.state.service.requeue_quarantined
+                requeued = retry(payload.channel) if payload.channel else retry()
         except Exception:
             logger.exception("failed to requeue quarantined files")
         return {"id": calibration_id, "name": payload.name,
                 "calibrated": payload.calibrated,
                 "requeued_files": requeued}
 
+    @app.get("/api/v1/calibrations")
+    def calibration_history(channel: str | None = None, limit: int = Query(20, ge=1, le=100),
+                            _: None = Depends(require_operator)):
+        return {"items": repo.calibration_history(channel, limit)}
+
     @app.get("/api/v1/calibrations/current")
-    def current_calibration(_: None = Depends(require_operator)):
-        row = repo.current_calibration()
+    def current_calibration(channel: str | None = None, _: None = Depends(require_operator)):
+        row = repo.current_calibration(channel)
         if row is None:
             raise HTTPException(status_code=404, detail="no calibration")
         return row

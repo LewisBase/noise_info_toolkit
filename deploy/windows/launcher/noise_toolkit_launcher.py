@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tomllib
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -62,7 +63,9 @@ class Launcher:
         self._stop_requested = False
 
         self.window = tk.Tk()
-        self.window.title(APP_NAME)
+        with (root / "pyproject.toml").open("rb") as project:
+            version = tomllib.load(project)["project"]["version"]
+        self.window.title(f"{APP_NAME} {version}")
         self.window.geometry("960x720")
         self.window.minsize(820, 600)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
