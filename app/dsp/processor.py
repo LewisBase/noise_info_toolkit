@@ -17,7 +17,7 @@ from scipy.signal import lfilter, sosfilt
 from app.domain.calibration import Calibration
 from app.domain.dose import DoseStandard, calculate_dose_increment
 from app.domain.kurtosis import kurtosis_from_moments
-from app.domain.metrics import BAND_COUNT, FreqBandMoments, Metrics
+from app.domain.metrics import BAND_COUNT, BAND_NAMES, FreqBandMoments, Metrics
 from app.dsp.filters import BandDesign, WeightingDesign
 
 
@@ -176,6 +176,12 @@ class StreamingNoiseProcessor:
         metrics.kurtosis_c = kurtosis_from_moments(
             n, float(weighted_c.sum()), float(c2.sum()),
             float((c2 * weighted_c).sum()), float((c2 * c2).sum()))
+        valid_s = 0.0 if artifact else duration
+        metrics.energy_seconds = dict.fromkeys(("laeq", "lceq", "lzeq"), valid_s)
+        metrics.energy_seconds.update({
+            name: valid_s if band is not None else 0.0
+            for name, band in zip(BAND_NAMES, self._bands)
+        })
         metrics.artifact = artifact
         metrics.valid = not artifact
 
@@ -186,7 +192,7 @@ class StreamingNoiseProcessor:
                 metrics.laeq is not None and metrics.laeq < self.qc.underrange_db)
             metrics.wearing = (
                 metrics.laeq is not None and metrics.laeq > self.qc.wearing_db)
-            if metrics.laeq is not None:
+            if metrics.valid and metrics.laeq is not None:
                 for standard, attr in (
                     (DoseStandard.NIOSH, "dose_frac_niosh"),
                     (DoseStandard.OSHA_PEL, "dose_frac_osha_pel"),

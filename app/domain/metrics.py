@@ -102,6 +102,9 @@ class Metrics:
 
     calibrated: bool = False
     level_unit: str = "dBFS"
+    # Seconds contributing to each linear-energy average, including valid zeros.
+    energy_seconds: dict[str, float] = field(default_factory=dict)
+    calibration_id: int | None = None
 
     def band_spl(self, name_or_index: str | int) -> Optional[float]:
         idx = (BAND_NAMES.index(name_or_index)
@@ -180,6 +183,8 @@ class Metrics:
             },
             "calibrated": self.calibrated,
             "level_unit": self.level_unit,
+            "energy_seconds": self.energy_seconds,
+            "calibration_id": self.calibration_id,
         }
         if include_sets:
             data["event_name"] = self.event_name

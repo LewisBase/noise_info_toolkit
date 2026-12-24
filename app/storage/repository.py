@@ -7,12 +7,15 @@ import json
 import math
 import re
 import uuid
+from itertools import chain
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 from sqlalchemy import func, select
 
+from app import __version__
+from app.domain.energy import Energy
 from app.domain.dose import DoseStandard, calculate_dose_increment
 from app.domain.kurtosis import (
     DEFAULT_KURTOSIS_LAMBDA, adjust_laeq, kurtosis_from_moments,
@@ -73,39 +76,46 @@ class Repository:
 
     # ---------------- calibrations ----------------
     def add_calibration(self, calibration, name: str,
-                        certificate: str | None = None) -> int:
-        now = datetime.now(timezone.utc)
+                        certificate: str | None = None, *,
+                        channel: str | None = None,
+                        microphone: str | None = None) -> int:
+        """Append a revision. Existing sessions retain their original reference."""
+        if not name.strip() or (channel is not None and not channel.strip()):
+            raise ValueError("empty calibration name or channel")
+        if calibration.pa_per_unit <= 0 or not all(map(math.isfinite, (
+                calibration.pa_per_unit, calibration.offset_pa, calibration.offset_db))):
+            raise ValueError("invalid calibration coefficients")
         with self.db.session_scope() as db:
-            row = db.execute(
-                select(CalibrationRow).where(CalibrationRow.name == name)
-            ).scalars().first()
-            if row is None:
-                row = CalibrationRow(name=name, created_at=now)
-                db.add(row)
-            row.unit = calibration.unit
-            row.pa_per_unit = calibration.pa_per_unit
-            row.offset_pa = calibration.offset_pa
-            row.offset_db = calibration.offset_db
-            row.calibrated = calibration.calibrated
-            row.certificate = certificate
+            # v2 has a UNIQUE constraint on name. Keep it as an internal key.
+            row = CalibrationRow(
+                name=uuid.uuid4().hex, display_name=name, channel=channel,
+                microphone=microphone, created_at=datetime.now(timezone.utc),
+                unit=calibration.unit, pa_per_unit=calibration.pa_per_unit,
+                offset_pa=calibration.offset_pa, offset_db=calibration.offset_db,
+                calibrated=calibration.calibrated, certificate=certificate)
+            db.add(row)
             db.flush()
             return int(row.id)
 
-    def current_calibration(self) -> dict | None:
+    def calibration_history(self, channel: str | None = None, limit: int = 20) -> list[dict]:
         with self.db.session_scope() as db:
-            row = db.execute(
-                select(CalibrationRow).order_by(
-                    CalibrationRow.created_at.desc()).limit(1)
-            ).scalars().first()
-            if row is None:
-                return None
-            return {
-                "id": row.id, "name": row.name, "unit": row.unit,
+            rows = db.scalars(select(CalibrationRow).where(
+                CalibrationRow.channel == channel
+            ).order_by(CalibrationRow.id.desc()).limit(limit))
+            return [{
+                "id": row.id, "name": row.display_name or row.name,
+                "channel": row.channel, "microphone": row.microphone, "unit": row.unit,
                 "pa_per_unit": row.pa_per_unit, "offset_pa": row.offset_pa,
                 "offset_db": row.offset_db, "calibrated": row.calibrated,
                 "certificate": row.certificate,
                 "created_at": row.created_at.isoformat(),
-            }
+            } for row in rows]
+
+    def current_calibration(self, channel: str | None = None) -> dict | None:
+        rows = self.calibration_history(channel, 1)
+        if not rows and channel is not None:
+            rows = self.calibration_history(None, 1)
+        return rows[0] if rows else None
 
     # ---------------- sessions ----------------
     def create_session(self, channel: str, profile: str = "NIOSH",
@@ -150,9 +160,10 @@ class Repository:
                 ).order_by(SessionRow.start_time_utc.desc())
             ).scalars().first()
             if row is not None:
-                if calibration_id is not None and row.calibration_id is None:
-                    row.calibration_id = calibration_id
-                return row.id
+                if row.calibration_id == calibration_id:
+                    return row.id
+                row.state = "stopped"
+                row.end_time_utc = datetime.now(timezone.utc)
         return self.create_session(channel=channel, profile=profile,
                                    calibration_id=calibration_id)
 
@@ -263,14 +274,17 @@ class Repository:
             ).scalars().all()
             return [self._job_dict(row) for row in rows]
 
-    def job_file_paths(self, statuses: tuple[str, ...]) -> list[str]:
+    def job_file_paths(self, statuses: tuple[str, ...], *,
+                       channel: str | None = None, calibration_only: bool = False) -> list[str]:
         if not statuses:
             return []
         with self.db.session_scope() as db:
-            rows = db.execute(
-                select(JobRow.file_path).where(JobRow.status.in_(statuses))
-                .distinct()
-            ).scalars().all()
+            stmt = select(JobRow.file_path).where(JobRow.status.in_(statuses))
+            if channel is not None:
+                stmt = stmt.where(JobRow.channel == channel)
+            if calibration_only:
+                stmt = stmt.where(JobRow.last_error.startswith("calibration required"))
+            rows = db.scalars(stmt.distinct()).all()
             return [str(row) for row in rows]
 
     def mark_job(self, job_id: str, status: str, error: str | None = None) -> None:
@@ -381,65 +395,119 @@ class Repository:
 
     def export_results_csv(self, export_dir: Path,
                            limit: int = 200000) -> dict[str, str]:
-        """Write metric/event/file-result rows to per-channel CSVs.
-
-        Each channel gets its own ``results_<channel>_<stamp>.csv``,
-        ``file_results_<channel>_<stamp>.csv`` and
-        ``events_<channel>_<stamp>.csv``, so CH1 and CH2 recordings never share
-        a result file.  Returned keys are ``metrics:<channel>`` etc.
-        """
+        """Export all records, splitting each channel into bounded CSV parts."""
+        if limit <= 0:
+            raise ValueError("limit must be positive")
         export_dir = Path(export_dir)
         export_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         paths: dict[str, str] = {}
-        with self.db.session_scope() as db:
-            def stream_rows(file_kind: str, key_kind: str, mapper,
-                            statement, json_keys: tuple[str, ...]) -> None:
-                """Stream rows into per-channel files one row at a time."""
-                writers: dict[str, tuple] = {}
-                try:
-                    # yield_per avoids loading the whole (up to 200k-row)
-                    # history into Python memory before the first CSV write.
-                    rows = db.execute(
-                        statement.execution_options(yield_per=1000)
-                    ).scalars()
-                    for row in rows:
-                        item = mapper(row)
-                        channel = str(item.get("channel") or "unknown")
-                        entry = writers.get(channel)
-                        if entry is None:
-                            name = self._safe_channel_name(channel)
-                            path = export_dir / f"{file_kind}_{name}_{stamp}.csv"
-                            handle = path.open(
-                                "w", encoding="utf-8-sig", newline="")
-                            writer = csv.DictWriter(
-                                handle, fieldnames=list(item.keys()))
-                            writer.writeheader()
-                            writers[channel] = (handle, writer)
-                            paths[f"{key_kind}:{channel}"] = str(path)
-                            entry = writers[channel]
-                        clean = dict(item)
-                        for key in json_keys:
-                            clean[key] = json.dumps(clean.get(key),
-                                                    ensure_ascii=False)
-                        entry[1].writerow(clean)
-                finally:
-                    for handle, _ in writers.values():
-                        handle.close()
+        manifest = []
+        labels: dict[str, str] = {}
+        used = set()
 
-            stream_rows(
-                "results", "metrics", self._metric_dict,
-                select(TimeHistoryRow).order_by(
-                    TimeHistoryRow.timestamp_utc.asc()).limit(limit),
-                ("freq_spl", "freq_moments"))
-            stream_rows(
-                "file_results", "file_results", self._file_result_dict,
-                select(FileResultRow).order_by(FileResultRow.created_at.asc()),
-                ())
-            stream_rows(
-                "events", "events", self._event_dict,
-                select(EventRow).order_by(EventRow.start_time_utc.asc()),
-                ("trigger_flags",))
+        def label(channel):
+            if channel not in labels:
+                base = self._safe_channel_name(channel)[:80]
+                name = base
+                suffix = 1
+                while name.casefold() in used:
+                    suffix += 1
+                    name = f"{base}_{suffix}"
+                labels[channel] = name
+                used.add(name.casefold())
+            return labels[channel]
+
+        def write_parts(kind, key, header, rows):
+            # Input sorted by channel. Only one file and one DB batch in memory.
+            handle = None
+            previous = None
+            channel_idx = header.index("channel")
+            date_idx = header.index("timestamp_utc" if kind == "results" else "start_time_utc")
+            try:
+                for row in rows:
+                    channel = str(row[channel_idx] or "unknown")
+                    if channel != previous:
+                        previous, count = channel, 0
+                    if count % limit == 0:
+                        if handle:
+                            handle.close()
+                        part = count // limit + 1
+                        suffix = f"_part{part:03d}" if part > 1 else ""
+                        path = export_dir / f"{kind}_{label(channel)}_{stamp}{suffix}.csv"
+                        handle = path.open("x", encoding="utf-8-sig", newline="")
+                        writer = csv.writer(handle)
+                        writer.writerow(header)
+                        prefix = key if part == 1 else f"{key}_part{part}"
+                        paths[f"{prefix}:{channel}"] = str(path)
+                        entry = {"file": path.name, "kind": key, "channel": channel,
+                                 "rows": 0, "first_utc": row[date_idx]}
+                        manifest.append(entry)
+                    writer.writerow(row)
+                    entry["last_utc"] = row[date_idx]
+                    entry["rows"] += 1
+                    count += 1
+            finally:
+                if handle:
+                    handle.close()
+
+        with self.db.session_scope() as db:
+            # Python 3.11 sqlite3 does not BEGIN on SELECT by default. Keep
+            # the same WAL snapshot across counts and all three exports.
+            db.connection().exec_driver_sql("BEGIN")
+            expected = {key: db.scalar(select(func.count()).select_from(model))
+                        for key, model in (("metrics", TimeHistoryRow),
+                                           ("events", EventRow),
+                                           ("file_results", FileResultRow))}
+            # Keep existing JSON text. Decoding and re-encoding every band
+            # and moment dominates the cost of large exports.
+            table = TimeHistoryRow.__table__
+            columns = list(table.columns)
+            header = [col.name.removesuffix("_json") for col in columns]
+            dates = [header.index(k) for k in ("timestamp_utc", "recorded_at")]
+            json_cols = [i for i, c in enumerate(columns) if c.name.endswith("_json")]
+
+            def metrics():
+                stmt = select(table).order_by(table.c.channel, table.c.timestamp_utc,
+                                               table.c.id)
+                for row in db.execute(stmt.execution_options(yield_per=1000)):
+                    fields = list(row)
+                    for i in dates:
+                        if fields[i] is not None:
+                            fields[i] = fields[i].isoformat()
+                    for i in json_cols:
+                        fields[i] = fields[i] or "{}"
+                    yield fields
+
+            write_parts("results", "metrics", header, metrics())
+            for kind, model, by, mapper, json_key in (
+                ("file_results", FileResultRow, FileResultRow.created_at,
+                 self._file_result_dict, "calibration"),
+                ("events", EventRow, EventRow.start_time_utc,
+                 self._event_dict, "trigger_flags"),
+            ):
+                stmt = select(model).order_by(model.channel, by, model.id)
+                items = map(mapper, db.scalars(stmt.execution_options(yield_per=1000)))
+                first = next(items, None)
+                if first is None:
+                    continue
+
+                def records():
+                    for item in chain((first,), items):
+                        item[json_key] = _json(item.get(json_key))
+                        yield list(item.values())
+
+                write_parts(kind, kind, list(first), records())
+        if manifest:
+            actual = {key: sum(r["rows"] for r in manifest if r["kind"] == key)
+                      for key in expected}
+            if actual != expected:
+                raise RuntimeError(f"incomplete export: {actual} vs {expected}")
+            report = export_dir / f"manifest_{stamp}.json"
+            report.write_text(json.dumps({
+                "export_version": __version__, "expected": expected, "actual": actual,
+                "files": manifest}, ensure_ascii=False, indent=2), encoding="utf-8")
+            paths["manifest"] = str(report)
         return paths
 
     # ---------------- file results ----------------
@@ -475,7 +543,8 @@ class Repository:
 
     def finalize_file_result(self, file_result_id: int, metrics, status: str = "done",
                              error: str | None = None, event_count: int = 0,
-                             sample_rate: int | None = None) -> None:
+                             sample_rate: int | None = None,
+                             calibration: dict | None = None) -> None:
         now = datetime.now(timezone.utc)
         with self.db.session_scope() as db:
             row = db.get(FileResultRow, file_result_id)
@@ -484,6 +553,9 @@ class Repository:
             row.status = status
             row.error = error
             row.updated_at = now
+            row.processor_version = __version__
+            if calibration is not None:
+                row.calibration_json = _json(calibration)
             if metrics is not None:
                 row.start_time_utc = metrics.timestamp_utc
                 row.end_time_utc = (metrics.timestamp_utc
@@ -565,7 +637,7 @@ class Repository:
             rows = db.execute(
                 select(TimeHistoryRow).where(
                     TimeHistoryRow.file_result_id == file_result_id)
-                .order_by(TimeHistoryRow.timestamp_utc.asc()).limit(limit)
+                .order_by(TimeHistoryRow.timestamp_utc.asc(), TimeHistoryRow.id.asc()).limit(limit)
             ).scalars().all()
             return self._dedupe_metrics(
                 [self._metric_dict(row) for row in rows])
@@ -601,6 +673,7 @@ class Repository:
             "dose_osha_hca": row.dose_osha_hca, "dose_eu_iso": row.dose_eu_iso,
             "event_count": row.event_count, "overload_count": row.overload_count,
             "invalid_ratio": row.invalid_ratio, "status": row.status,
+            "calibration": json.loads(row.calibration_json or "null"),
             "error": row.error, "processor_version": row.processor_version,
             "created_at": row.created_at.isoformat(),
             "updated_at": row.updated_at.isoformat(),
@@ -633,6 +706,8 @@ class Repository:
             beta_kurtosis=metrics.beta_kurtosis,
             n_samples=metrics.n_samples, s1=metrics.s1, s2=metrics.s2,
             s3=metrics.s3, s4=metrics.s4,
+            energy_seconds_json=_json(metrics.energy_seconds),
+            calibration_id=metrics.calibration_id,
             freq_spl_json=_json({
                 name: value for name, value in zip(
                     ("63Hz", "125Hz", "250Hz", "500Hz", "1kHz",
@@ -685,7 +760,7 @@ class Repository:
             if session_id is not None:
                 stmt = stmt.where(TimeHistoryRow.session_id == session_id)
             row = db.execute(
-                stmt.order_by(TimeHistoryRow.timestamp_utc.desc()).limit(1)
+                stmt.order_by(TimeHistoryRow.timestamp_utc.desc(), TimeHistoryRow.id.desc()).limit(1)
             ).scalars().first()
             return self._metric_dict(row) if row else None
 
@@ -707,7 +782,7 @@ class Repository:
             if end is not None:
                 stmt = stmt.where(TimeHistoryRow.timestamp_utc <= end)
             rows = db.execute(
-                stmt.order_by(TimeHistoryRow.timestamp_utc.asc())
+                stmt.order_by(TimeHistoryRow.timestamp_utc.asc(), TimeHistoryRow.id.asc())
                 .offset(offset).limit(limit)
             ).scalars().all()
             return self._dedupe_metrics([self._metric_dict(r) for r in rows])
@@ -729,11 +804,15 @@ class Repository:
                 stmt = stmt.where(TimeHistoryRow.timestamp_utc >= start)
             if end is not None:
                 stmt = stmt.where(TimeHistoryRow.timestamp_utc <= end)
-            stmt = stmt.order_by(TimeHistoryRow.timestamp_utc.asc())
+            stmt = stmt.order_by(TimeHistoryRow.timestamp_utc.asc(), TimeHistoryRow.id.asc())
             rows = db.execute(
                 stmt.execution_options(yield_per=1000)).scalars()
             seen: set[tuple] = set()
+            previous = None
             for row in rows:
+                if row.timestamp_utc != previous:
+                    seen.clear()
+                    previous = row.timestamp_utc
                 key = (row.file_result_id, row.timestamp_utc)
                 if key in seen:
                     continue
@@ -752,7 +831,7 @@ class Repository:
             if session_id is not None:
                 stmt = stmt.where(TimeHistoryRow.session_id == session_id)
             rows = db.execute(
-                stmt.order_by(TimeHistoryRow.timestamp_utc.desc()).limit(limit)
+                stmt.order_by(TimeHistoryRow.timestamp_utc.desc(), TimeHistoryRow.id.desc()).limit(limit)
             ).scalars().all()
             rows.reverse()
             return self._dedupe_metrics([self._metric_dict(r) for r in rows])
@@ -785,19 +864,23 @@ class Repository:
         Only one accumulator per minute is kept, so a caller can pass a
         generator over a multi-day range without loading every raw row.
         """
-        buckets: dict[str, dict[str, Any]] = {}
+        buckets: dict[tuple, dict[str, Any]] = {}
         for row in rows:
             try:
                 stamp = datetime.fromisoformat(row["timestamp_utc"])
                 key = stamp.replace(second=0, microsecond=0).isoformat()
             except (KeyError, TypeError, ValueError):
                 continue
+            # Never average different pressure references or calibration revisions.
+            key = (key, str(row.get("channel")), str(row.get("level_unit")),
+                   str(row.get("calibrated")), str(row.get("calibration_id")))
             bucket = buckets.get(key)
             if bucket is None:
                 bucket = {
                     "first": dict(row),
+                    "coverage": [],
                     "duration": 0.0,
-                    "energy": {name: [0.0, 0.0] for name in
+                    "energy": {name: Energy() for name in
                                ("laeq", "lceq", "lzeq")},
                     "peaks": {name: None for name in
                               ("lafmax", "lasmax", "lcsmax", "lzpeak",
@@ -820,13 +903,12 @@ class Repository:
                 buckets[key] = bucket
             weight = float(row.get("duration_s") or 0.0)
             bucket["duration"] += weight
-            for name in ("laeq", "lceq", "lzeq"):
-                value = row.get(name)
-                if (value is not None and weight > 0
-                        and math.isfinite(float(value))):
-                    entry = bucket["energy"][name]
-                    entry[0] += 10 ** (float(value) / 10.0) * weight
-                    entry[1] += weight
+            bucket["coverage"].append((stamp.second, stamp.microsecond, weight))
+            measured = row.get("energy_seconds") or {}
+            if not measured and row.get("valid") is False:
+                weight = 0.0
+            for name, acc in bucket["energy"].items():
+                acc.add(row.get(name), weight, measured=measured.get(name))
             for name in bucket["peaks"]:
                 value = row.get(name)
                 if value is not None:
@@ -838,11 +920,9 @@ class Repository:
             for name in bucket["doses"]:
                 bucket["doses"][name] += float(row.get(name) or 0.0)
             for name, value in (row.get("freq_spl") or {}).items():
-                if value is None or not math.isfinite(float(value)):
-                    continue
-                entry = bucket["freq"].setdefault(name, [0.0, 0])
-                entry[0] += 10 ** (float(value) / 10.0)
-                entry[1] += 1
+                if name not in bucket["freq"]:
+                    bucket["freq"][name] = Energy()
+                bucket["freq"][name].add(value, weight, measured=measured.get(name))
             bucket["n_samples"] += int(row.get("n_samples") or 0)
             for name in bucket["moments"]:
                 bucket["moments"][name] += float(row.get(name) or 0.0)
@@ -861,11 +941,14 @@ class Repository:
         for key in sorted(buckets):
             bucket = buckets[key]
             item = bucket["first"]
-            item["timestamp_utc"] = key
+            item["timestamp_utc"] = key[0]
             item["duration_s"] = bucket["duration"]
-            for name, (power, total) in bucket["energy"].items():
-                item[name] = (10 * math.log10(power / total)
-                              if total > 0 and power > 0 else None)
+            item["coverage"] = bucket["coverage"]
+            item["energy_seconds"] = {
+                name: acc.seconds for group in ("energy", "freq")
+                for name, acc in bucket[group].items()}
+            for name, acc in bucket["energy"].items():
+                item[name] = acc.level
             for name, value in bucket["peaks"].items():
                 item[name] = value
             for name, value in bucket["instant"].items():
@@ -873,10 +956,7 @@ class Repository:
             for name, value in bucket["doses"].items():
                 item[name] = value
             item["freq_spl"] = {
-                name: (10 * math.log10(power / count)
-                       if count > 0 and power > 0 else None)
-                for name, (power, count) in bucket["freq"].items()
-            }
+                name: acc.level for name, acc in bucket["freq"].items()}
             item["n_samples"] = bucket["n_samples"]
             for name, value in bucket["moments"].items():
                 item[name] = value
@@ -899,7 +979,7 @@ class Repository:
             item["kurtosis_adjustment_db"] = adjustment
             item["kurtosis_adjustment_applied"] = applied
 
-            duration = float(item.get("duration_s") or 0.0)
+            duration = item["energy_seconds"]["laeq"]
             for field, standard in _DOSE_STANDARDS:
                 adjusted_field = field + "_adjusted"
                 if (adjusted is not None and item.get("calibrated")
@@ -970,6 +1050,8 @@ class Repository:
             "kurtosis_c": row.kurtosis_c, "beta_kurtosis": row.beta_kurtosis,
             "n_samples": row.n_samples, "s1": row.s1, "s2": row.s2,
             "s3": row.s3, "s4": row.s4,
+            "calibration_id": row.calibration_id,
+            "energy_seconds": json.loads(row.energy_seconds_json or "{}"),
             "freq_spl": json.loads(row.freq_spl_json) if row.freq_spl_json else {},
             "freq_moments": json.loads(row.freq_moments_json) if row.freq_moments_json else {},
             "calibrated": row.calibrated, "level_unit": row.level_unit,
@@ -1027,7 +1109,7 @@ class Repository:
             if channel:
                 stmt = stmt.where(EventRow.channel == channel)
             rows = db.execute(
-                stmt.order_by(EventRow.start_time_utc.desc())
+                stmt.order_by(EventRow.start_time_utc.desc(), EventRow.id.desc())
                 .offset(offset).limit(limit)
             ).scalars().all()
             return [self._event_dict(r) for r in rows]

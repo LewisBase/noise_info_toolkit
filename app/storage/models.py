@@ -39,6 +39,9 @@ class CalibrationRow(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(100), nullable=False, unique=True)
+    display_name = Column(String(100))
+    channel = Column(String(128))
+    microphone = Column(String(128))
     unit = Column(String(32), nullable=False)
     pa_per_unit = Column(Float, nullable=False, default=1.0)
     offset_pa = Column(Float, default=0.0)
@@ -139,6 +142,8 @@ class TimeHistoryRow(Base):
     s3 = Column(Float, default=0.0)
     s4 = Column(Float, default=0.0)
 
+    energy_seconds_json = Column(Text)
+    calibration_id = Column(Integer)
     freq_spl_json = Column(Text)
     freq_moments_json = Column(Text)
     calibrated = Column(Boolean, default=False)
@@ -268,6 +273,7 @@ class FileResultRow(Base):
     invalid_ratio = Column(Float, default=0.0)
     status = Column(String(16), default="pending", index=True)
     error = Column(Text)
+    calibration_json = Column(Text)
     processor_version = Column(String(32), default="scipy-sos-v1")
     created_at = Column(UtcDateTime, nullable=False)
     updated_at = Column(UtcDateTime, nullable=False)

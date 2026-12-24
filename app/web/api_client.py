@@ -37,12 +37,14 @@ class ApiClient:
         return self._request("GET", endpoint, params=params)
 
     def stream_url(self, channel: str | None = None,
-                   since: str | None = None, limit: int = 200) -> str:
+                   since: str | None = None, limit: int = 200,
+                   compare: list[str] | None = None) -> str:
         from urllib.parse import quote
         base = self.base_url.rstrip("/")
         params = [f"limit={int(limit)}"]
         if channel:
             params.append(f"channel={quote(channel)}")
+        params.extend(f"compare={quote(name)}" for name in compare or [])
         if since:
             params.append(f"since={quote(since)}")
         if self.api_key:
@@ -151,6 +153,14 @@ class ApiClient:
     def stop_session(self, session_id: str) -> dict:
         return self._request("POST", f"/api/v1/sessions/{session_id}/stop")
 
+    def session_page(self, session_id: str, channel: str, offset: int) -> dict:
+        return self._get(f"/api/v1/sessions/{session_id}/metrics",
+                         channel=channel, limit=1000, offset=offset, aggregate="minute")
+
+    def event_page(self, session_id: str, channel: str, offset: int) -> dict:
+        return self._get(f"/api/v1/sessions/{session_id}/events",
+                         channel=channel, limit=100, offset=offset)
+
     def session_metrics(self, session_id: str, channel: str,
                         limit: int = 1000,
                         aggregate: str = "raw") -> list[dict]:
@@ -179,8 +189,13 @@ class ApiClient:
     def system_events(self, limit: int = 100) -> list[dict]:
         return self._get("/api/v1/system-events", limit=limit).get("items", [])
 
-    def calibration(self) -> dict:
-        return self._get("/api/v1/calibrations/current")
+    def calibration(self, channel: str | None = None) -> dict:
+        params = {"channel": channel} if channel else {}
+        return self._get("/api/v1/calibrations/current", **params)
+
+    def calibration_history(self, channel: str | None = None) -> list[dict]:
+        params = {"channel": channel} if channel else {}
+        return self._get("/api/v1/calibrations", **params)["items"]
 
     def add_calibration(self, payload: dict) -> dict:
         return self._request("POST", "/api/v1/calibrations", json=payload)

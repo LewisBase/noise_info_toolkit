@@ -23,8 +23,9 @@ import streamlit.components.v1 as components
 from scipy import signal
 from scipy.io import wavfile
 
+from app.domain.energy import summarize
 from app.web.api_client import ApiClient, ApiError
-from app.web.formatters import BAND_ORDER, band_series, energy_mean, fmt
+from app.web.formatters import BAND_ORDER, band_series, fmt
 
 TZ = ZoneInfo(os.getenv("NIT_TIMEZONE", "Asia/Shanghai"))
 
@@ -48,6 +49,8 @@ def _local_time(value: str | None) -> str:
 
 def _cumulative_dose_frame(frame: pd.DataFrame,
                            fields: list[str]) -> pd.DataFrame | None:
+    if "calibrated" in frame and not frame["calibrated"].all():
+        return None
     data: dict[str, object] = {}
     for field in fields:
         cumulative = "cumulative_" + field
@@ -63,23 +66,13 @@ def _cumulative_dose_frame(frame: pd.DataFrame,
     return result
 
 
-def _cumulative_value(frame: pd.DataFrame, field: str):
-    cumulative = "cumulative_" + field
-    if cumulative in frame.columns:
-        values = frame[cumulative].dropna()
-        return values.iloc[-1] if not values.empty else None
-    if field in frame.columns:
-        return frame[field].fillna(0.0).sum()
-    return None
-
-
 def _frame(rows: list[dict]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
     frame = pd.DataFrame(rows)
     if "timestamp_utc" in frame:
         frame["timestamp"] = pd.to_datetime(
-            frame["timestamp_utc"], utc=True, errors="coerce").dt.tz_convert(TZ)
+            frame["timestamp_utc"], format="mixed", utc=True, errors="coerce").dt.tz_convert(TZ)
     return frame
 
 
@@ -95,18 +88,6 @@ def _history(client: ApiClient, channel: str, hours: float = 1.0,
     now = datetime.now(TZ)
     return _frame(client.history(channel, now - timedelta(hours=hours), now,
                                  limit=limit, recorded_since=since))
-
-
-def _compare_frame(client: ApiClient, channels: list[str],
-                   hours: float = 1.0, since: str | None = None) -> pd.DataFrame:
-    frames = []
-    for name in channels:
-        frame = _history(client, name, hours=hours, limit=500, since=since)
-        if not frame.empty:
-            frame = frame.copy()
-            frame["channel"] = name
-            frames.append(frame)
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def _events_for_chart(client: ApiClient, channel: str,
@@ -287,7 +268,7 @@ def render_sidebar(client: ApiClient, channels: list[str]
     elif export_state == "done":
         paths = export_job.get("result") or {}
         if paths:
-            st.sidebar.caption("最近导出：")
+            st.sidebar.caption("最近导出 · 每个文件最多 20 万行，总数见 manifest 清单")
             for kind, path in paths.items():
                 st.sidebar.code(path, language=None)
         else:
@@ -345,7 +326,7 @@ def render_sidebar(client: ApiClient, channels: list[str]
     compare_options = [item for item in channels if item != channel]
     compare_channels = st.sidebar.multiselect(
         "对比通道", compare_options, default=[],
-        help="在实时/历史趋势中叠加其他通道的 LAeq。")
+        help="实时页显示各通道最新窗口，历史页按时间配对比较 LAeq。")
     st.sidebar.caption("实时页由 SSE 驱动；历史页使用服务端查询。")
     return channel, compare_channels
 
@@ -574,7 +555,8 @@ def _render_live_body(client: ApiClient, channel: str) -> None:
         st.dataframe(frame.tail(20), width="stretch")
 
 
-def render_realtime(client: ApiClient, channel: str) -> None:
+def render_realtime(client: ApiClient, channel: str,
+                    compare_channels: list[str] | None = None) -> None:
     st.subheader(f"{channel} 实时监控")
     try:
         processing = client.monitor_config().get("processing", {})
@@ -585,10 +567,12 @@ def render_realtime(client: ApiClient, channel: str) -> None:
     since = processing.get("started_at")
     if not running or not since:
         since = datetime.now(timezone.utc).isoformat()
-    url = client.stream_url(channel=channel, since=since, limit=500)
+    url = client.stream_url(channel=channel, since=since, limit=500, compare=compare_channels)
     template = Path(__file__).with_name("live_sse.html").read_text(
         encoding="utf-8")
-    html = template.replace("__STREAM_URL__", json.dumps(url))
+    config = {"url": url, "channel": channel, "compare": compare_channels or [],
+              "timezone": str(TZ)}
+    html = template.replace("__CONFIG__", json.dumps(config).replace("<", r"\u003c"))
     components.html(html, height=1100, scrolling=True)
     if not running:
         st.caption("监测未启动；SSE 连接后，开始监测并处理新文件即会显示窗口。")
@@ -597,19 +581,104 @@ def render_realtime(client: ApiClient, channel: str) -> None:
 # ---------------------------------------------------------------------------
 # history tab
 # ---------------------------------------------------------------------------
-def _render_channel_compare(client: ApiClient, channel: str,
-                            compare_channels: list[str],
-                            since: str | None = None) -> None:
-    if not compare_channels:
+def _render_summary(payload: dict) -> None:
+    stats = payload.get("summary")
+    scope = "全部筛选结果" if stats is not None else "本页"
+    if stats is None:
+        stats = summarize(payload["items"])
+    if stats.get("mixed_units"):
+        st.warning(f"{scope}包含不同单位或校准状态，已停用跨组汇总。")
         return
-    frame = _compare_frame(client, [channel] + compare_channels, hours=1.0,
-                           since=since)
-    if frame.empty:
-        return
-    fig = px.line(frame, x="timestamp", y="laeq", color="channel",
-                  labels={"laeq": "LAeq (dBA)", "timestamp": "时间"},
-                  title="多通道 LAeq 对比（最近 1 小时）")
-    st.plotly_chart(fig, width="stretch")
+    seconds = stats.get("measured_s", 0)
+    st.caption(f"{scope} · LAeq 有效 {seconds:g} s / 共 {stats['duration_s']:g} s")
+    unit = (payload["items"][0].get("level_unit") if payload["items"] else None) or "dB"
+    metrics = [("平均 LAeq", "laeq"), ("最大 LZpeak", "lzpeak"),
+               ("最大 LCpeak", "lcpeak"), ("NIOSH 累计", "dose_niosh")]
+    if stats.get("laeq_adjusted") is not None:
+        metrics += [("平均 LAeq（校正）", "laeq_adjusted"),
+                    ("NIOSH 累计（校正）", "dose_niosh_adjusted")]
+    for col, (label, key) in zip(st.columns(len(metrics)), metrics):
+        value = stats.get(key)
+        if key == "laeq" and value is None:
+            text = "有效静音" if seconds else "无有效数据"
+        elif key.startswith("dose"):
+            text = fmt(value, "%", 3)
+        else:
+            text = fmt(value, unit)
+        col.metric(label, text)
+
+
+def _paired_levels(primary: pd.DataFrame, other: pd.DataFrame) -> pd.DataFrame:
+    """Never pair by row position, duplicate times or unequal references."""
+    def unique(frame):
+        return frame[~frame.timestamp.duplicated(keep=False)].set_index("timestamp")
+
+    left = unique(primary)
+    right = unique(other).reindex(left.index)
+    matched = left.duration_s.eq(right.duration_s)
+    for key in ("level_unit", "calibrated", "coverage"):
+        if key in left or key in right:
+            if key not in left or key not in right:
+                matched &= False
+            else:
+                matched &= left[key].eq(right[key])
+    for frame in (left, right):
+        if "valid" in frame:
+            matched &= frame.valid.eq(True)
+    data = pd.DataFrame(index=left.index)
+    data["primary"] = left.laeq
+    data["other"] = right.laeq.where(matched)
+    data["delta_db"] = data.other - data.primary
+    for name, frame in (("primary", left), ("other", right)):
+        if "calibration_id" in frame:
+            data[name + "_calibration_id"] = frame.calibration_id
+        if "level_unit" in frame:
+            data[name + "_unit"] = frame.level_unit
+    if "freq_spl" in left and "freq_spl" in right:
+        for band in BAND_ORDER:
+            a = pd.to_numeric(left.freq_spl.str.get(band), errors="coerce")
+            b = pd.to_numeric(right.freq_spl.str.get(band), errors="coerce")
+            data[f"delta_{band}"] = (b - a).where(matched)
+    return data.reset_index()
+
+
+def _render_channel_compare(client, channel, names, frame, start, end, aggregate, since):
+    # Restrict secondary queries to the visible primary range, including
+    # the last minute's original windows. Never shift matches across gaps.
+    lower = max(start, frame.timestamp.min().to_pydatetime())
+    upper = frame.timestamp.max().to_pydatetime()
+    if aggregate == "minute":
+        upper += timedelta(minutes=1, microseconds=-1)
+    for name in names:
+        try:
+            page = client.history_page(name, lower, min(upper, end), limit=10000,
+                                       offset=0, aggregate=aggregate, recorded_since=since)
+        except Exception as exc:
+            st.warning(f"{name} 加载失败，{exc}")
+            continue
+        if not page["items"]:
+            st.info(f"{name} 在本页时间范围内没有数据")
+            continue
+        if page["total"] > len(page["items"]):
+            st.warning(f"{name} 返回记录不完整，请缩小范围后对比。")
+            continue
+        pairs = _paired_levels(frame, _frame(page["items"]))
+        count = pairs.delta_db.count()
+        st.caption(f"{name} − {channel} · 本页配对 {count}/{len(frame)}"
+                   f"（{count / len(frame):.1%}）。仅配对时间、时长、单位和校准状态相同的有效记录。")
+        if not count:
+            continue
+        fig = go.Figure()
+        for field, label in (("primary", channel), ("other", name), ("delta_db", "ΔLAeq")):
+            fig.add_scatter(x=pairs.timestamp, y=pairs[field], name=label,
+                            mode="lines+markers", connectgaps=False,
+                            yaxis="y2" if field == "delta_db" else "y")
+        fig.update_layout(title="本页 LAeq 对比", yaxis_title="LAeq (dB)",
+                          yaxis2=dict(title="差值 (dB)", overlaying="y", side="right"))
+        st.plotly_chart(fig, width="stretch")
+        st.download_button(f"导出本页配对和频带差 · {name}",
+                           pairs.to_csv(index=False).encode("utf-8-sig"),
+                           file_name="comparison.csv", mime="text/csv")
 
 
 def render_history(client: ApiClient, channel: str,
@@ -630,7 +699,7 @@ def render_history(client: ApiClient, channel: str,
     if start > end:
         st.error("开始日期不能晚于结束日期")
         return
-    since = _run_started(client)
+    since = _run_started(client) if st.checkbox("仅本次监测入库的数据") else None
     try:
         payload = client.history_page(
             channel, start, end, limit=int(limit),
@@ -655,25 +724,11 @@ def render_history(client: ApiClient, channel: str,
     st.caption(
         f"共 {total} 条；第 {page}/{pages} 页；时间按 {TZ} 显示；"
         f"聚合={'分钟' if aggregate == 'minute' else '10 s'}{lambda_text}")
-    if has_adjusted:
-        c = st.columns(6)
-        c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
-        c[1].metric("平均 LAeq（校正）",
-                    fmt(energy_mean(frame["laeq_adjusted"])))
-        c[2].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-        c[3].metric("最大 LCpeak", fmt(frame["lcpeak"].max() if "lcpeak" in frame else None))
-        c[4].metric("NIOSH 累计",
-                    fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
-        c[5].metric("NIOSH 累计（校正）",
-                    fmt(_cumulative_value(frame, "dose_niosh_adjusted"), "%", 3))
-    else:
-        c = st.columns(4)
-        c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
-        c[1].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-        c[2].metric("最大 LCpeak", fmt(frame["lcpeak"].max() if "lcpeak" in frame else None))
-        c[3].metric("NIOSH 累计",
-                    fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
-
+    _render_summary(payload)
+    if compare_channels:
+        _render_channel_compare(client, channel, compare_channels, frame, start,
+                                end, aggregate, since)
+    st.caption("以下图表和明细显示本页记录。分钟累计量从筛选起点开始计算。")
     y_cols = ["laeq", "lceq", "laf", "las"]
     if has_adjusted:
         y_cols.insert(1, "laeq_adjusted")
@@ -722,7 +777,7 @@ def render_history(client: ApiClient, channel: str,
     with st.expander("数据表 / 导出"):
         st.dataframe(frame, width="stretch")
         st.download_button(
-            "导出 CSV", frame.to_csv(index=False).encode("utf-8-sig"),
+            "导出本页 CSV", frame.to_csv(index=False).encode("utf-8-sig"),
             file_name=f"{channel}_history.csv", mime="text/csv")
 
 
@@ -753,16 +808,18 @@ def render_file_results(client: ApiClient, channel: str) -> None:
     if not items:
         st.info("暂无文件结果；开始监测并处理文件后会自动生成。")
         return
-    st.caption(f"共 {total} 个文件；当前第 {page} 页")
+    st.caption(f"共 {total} 个文件，当前第 {page} 页")
     frame = pd.DataFrame(items)
     if "start_time_utc" in frame:
         frame["start_local"] = pd.to_datetime(
             frame["start_time_utc"], utc=True).dt.tz_convert(TZ).dt.strftime(
                 "%Y-%m-%d %H:%M:%S")
-    table_cols = ["id", "file_name", "channel", "status", "duration_s",
+    if "calibrated" in frame and "dose_niosh" in frame:
+        frame.loc[~frame["calibrated"].eq(True), "dose_niosh"] = None
+    table_cols = ["id", "file_name", "channel", "status", "duration_s", "level_unit",
                   "laeq", "lzpeak", "dose_niosh", "event_count",
                   "start_local", "error"]
-    st.caption(f"开始时间为北京时间（{TZ}）；文件详情图内的时间轴同样为北京时间。")
+    st.caption(f"开始时间和文件详情采用 {TZ} 时区。")
     st.dataframe(frame[[c for c in table_cols if c in frame]],
                  width="stretch")
 
@@ -776,9 +833,9 @@ def render_file_results(client: ApiClient, channel: str) -> None:
                            key="file_result_selected")
     detail = client.file_result(selected)
     c = st.columns(4)
-    c[0].metric("LAeq", fmt(detail.get("laeq")))
+    c[0].metric("LAeq", fmt(detail.get("laeq"), detail.get("level_unit") or "dB"))
     c[1].metric("LZpeak", fmt(detail.get("lzpeak")))
-    c[2].metric("NIOSH 剂量", fmt(detail.get("dose_niosh"), "%", 3))
+    c[2].metric("NIOSH 剂量", fmt(detail.get("dose_niosh") if detail.get("calibrated") else None, "%", 3))
     c[3].metric("事件数", str(detail.get("event_count", 0)))
     start_local = ""
     if detail.get("start_time_utc"):
@@ -789,6 +846,9 @@ def render_file_results(client: ApiClient, channel: str) -> None:
         f"{detail.get('file_path')} / {detail.get('sample_rate')} Hz / "
         f"{detail.get('status')} / 开始 {start_local} ({TZ}) / "
         f"{detail.get('processor_version')}")
+    if detail.get("calibration"):
+        with st.expander("处理该文件时的校准记录"):
+            st.json(detail["calibration"])
     if detail.get("error"):
         st.error(detail["error"])
 
@@ -814,7 +874,7 @@ def render_file_results(client: ApiClient, channel: str) -> None:
             dose_cols = [col for col in ("dose_niosh", "dose_osha_pel",
                                          "dose_osha_hca", "dose_eu_iso")
                          if col in mframe and mframe[col].notna().any()]
-            if dose_cols:
+            if dose_cols and detail.get("calibrated"):
                 cumulative = mframe[["timestamp"] + dose_cols].copy()
                 for col in dose_cols:
                     cumulative[col] = cumulative[col].fillna(0).cumsum()
@@ -879,9 +939,13 @@ def render_sessions(client: ApiClient, channel: str) -> None:
     selected_info = next((s for s in sessions if s["id"] == selected), {})
     st.json(selected_info)
 
+    channel = selected_info["channel"]
+    page = st.number_input("时序页码", 1, value=1, key=f"minutes_{selected}")
     try:
-        metrics = client.session_metrics(selected, channel, limit=1000,
-                                         aggregate="minute")
+        payload = client.session_page(selected, channel, (page - 1) * 1000)
+        metrics = payload["items"]
+        st.caption(f"共 {payload['total']} 条分钟记录，每页最多 1000 条")
+        _render_summary(payload)
     except Exception as exc:
         st.warning(f"会话时序数据不可用：{exc}")
         metrics = []
@@ -890,25 +954,6 @@ def render_sessions(client: ApiClient, channel: str) -> None:
         has_adjusted = (
             "laeq_adjusted" in frame.columns
             and frame["laeq_adjusted"].notna().any())
-        if has_adjusted:
-            c = st.columns(6)
-            c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
-            c[1].metric("平均 LAeq（校正）",
-                        fmt(energy_mean(frame["laeq_adjusted"])))
-            c[2].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-            c[3].metric("NIOSH 累计",
-                        fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
-            c[4].metric("NIOSH 累计（校正）",
-                        fmt(_cumulative_value(frame, "dose_niosh_adjusted"),
-                            "%", 3))
-            c[5].metric("分钟记录", f"{len(frame)}")
-        else:
-            c = st.columns(4)
-            c[0].metric("平均 LAeq", fmt(energy_mean(frame["laeq"])))
-            c[1].metric("最大 LZpeak", fmt(frame["lzpeak"].max() if "lzpeak" in frame else None))
-            c[2].metric("NIOSH 累计",
-                        fmt(_cumulative_value(frame, "dose_niosh"), "%", 3))
-            c[3].metric("分钟记录", f"{len(frame)}")
         y_cols = ["laeq", "lceq", "laf", "las"]
         if has_adjusted:
             y_cols.insert(1, "laeq_adjusted")
@@ -952,13 +997,16 @@ def render_sessions(client: ApiClient, channel: str) -> None:
     else:
         st.info("该会话暂无时序数据")
 
+    event_page = st.number_input("事件页码", 1, value=1, key=f"events_{selected}")
     try:
-        events = client.events(selected, channel, limit=100)
+        payload = client.event_page(selected, channel, (event_page - 1) * 100)
+        events = payload["items"]
+        st.caption(f"共 {payload['total']} 条事件，每页最多 100 条")
     except Exception as exc:
         st.warning(f"事件加载失败：{exc}")
         events = []
     if not events:
-        st.info("该会话没有异常事件")
+        st.info("本页没有异常事件")
         return
     st.markdown("**异常事件**")
     st.dataframe(pd.DataFrame(events), width="stretch")
@@ -1009,18 +1057,12 @@ def render_system(client: ApiClient, health: dict, retention: dict,
     st.subheader("系统状态")
     c = st.columns(4)
     c[0].metric("API", health.get("status", "?"))
-    c[1].metric("校准", "是" if health.get("calibrated") else "否")
+    c[1].metric("全局备用校准", "是" if health.get("calibrated") else "否")
     c[2].metric("留存模式", health.get("retention_mode", "?"))
     c[3].metric("监控目录", "有效" if health.get("watch_dir_exists") else "无效")
     st.caption(f"监控目录：{health.get('watch_dir', directory)}")
-    if health.get("calibrated"):
-        st.caption("系统级校准记录：已写入；报告前仍需确认校准器/证书有效。")
-    else:
-        st.warning(
-            "系统级校准记录：否（calibrations 表没有有效记录）。"
-            "文件若带 Pa 单位仍会按 Pa 计算并显示 dB SPL；"
-            "但正式合规测量前请用校准器写入校准记录。")
-
+    st.caption("文件自带的有效校准优先。原始数据按逻辑通道匹配，未设置的通道才使用全局记录。"
+               "输入单位必须一致。每个文件采用的系数请在文件结果中核对。")
     try:
         monitor = client.monitor_config()
     except Exception:
@@ -1065,11 +1107,24 @@ def render_system(client: ApiClient, health: dict, retention: dict,
 
     st.markdown("**留存策略 / 校准**")
     st.json(retention)
+    scope = st.session_state.get("channel", "CH1")
+    if st.checkbox("管理全局备用校准"):
+        scope = None
+    st.markdown(f"**校准范围 · {scope or '全局备用'}**")
+    if notice := st.session_state.pop("calibration_notice", None):
+        st.success(notice)
     try:
-        calibration = client.calibration()
-        st.json(calibration)
-    except Exception:
-        st.caption("尚未写入校准记录")
+        history = client.calibration_history(scope)
+        if history:
+            st.caption("最近 20 个版本，首行为当前记录。麦克风编号用于追溯。")
+            st.dataframe(pd.DataFrame(history), width="stretch")
+        elif scope and health.get("calibrated"):
+            st.caption("该通道没有专属校准，使用以下全局备用记录。")
+            st.json(client.calibration())
+        else:
+            st.caption("尚未写入校准记录")
+    except Exception as exc:
+        st.warning(f"读取校准记录失败，{exc}")
     if role == "admin":
         if st.button("预览留存（不删除）"):
             try:
@@ -1126,8 +1181,8 @@ def render_system(client: ApiClient, health: dict, retention: dict,
 
         st.markdown("**写入校准记录**")
         st.caption(
-            "dBFS 0 是数字满量程；dB SPL 参考声压固定为 20 µPa。"
-            "校准器给出的是 Pa/原始单位换算系数，不是修改 20 µPa 这个物理常数。")
+            "未校准时按原始数值相对 1 计算，只有归一化采样才能解释为数字满量程。dB SPL 参考声压固定为 20 µPa。"
+            "原始信号请填写 Pa/输入单位。已带 Pa 的文件直接使用文件校准。")
         with st.expander("由 94/114 dB 校准器计算 Pa/单位", expanded=False):
             calc_c = st.columns(2)
             cal_level = calc_c[0].number_input(
@@ -1141,20 +1196,22 @@ def render_system(client: ApiClient, health: dict, retention: dict,
                 f"目标声压 = {target_pa:.9f} Pa\n"
                 f"Pa/单位 = 目标声压 / 原始RMS = {target_pa / float(cal_raw_rms):.9f}",
                 language="text")
-        with st.form("calibration_form"):
+        with st.form(f"calibration_form_{scope}"):
+            mic = st.text_input("麦克风序列号")
             c = st.columns(3)
             name = c[0].text_input("校准名称", value="cal-94dB")
-            unit = c[1].selectbox("输入单位", ["Pa", "V", "mV", "counts"])
+            unit = c[1].selectbox("输入单位", ["counts", "V", "mV"])
             pa_per_unit = c[2].number_input(
-                "Pa/单位", min_value=1e-9, value=1.0, format="%.6f")
+                "Pa/单位", min_value=1e-12, value=1.0, format="%.12f")
             c = st.columns(3)
             offset_pa = c[0].number_input("偏置 (Pa)", value=0.0, format="%.6f")
             offset_db = c[1].number_input("偏置 (dB)", value=0.0, format="%.3f")
             certificate = c[2].text_input("证书/备注", value="")
-            submitted = st.form_submit_button("保存校准记录")
+            submitted = st.form_submit_button(f"保存并启用新版本 · {scope or '全局备用'}")
             if submitted:
                 try:
-                    client.add_calibration({
+                    saved = client.add_calibration({
+                        "channel": scope, "microphone": mic.strip() or None,
                         "name": name, "unit": unit,
                         "pa_per_unit": pa_per_unit,
                         "offset_pa": offset_pa,
@@ -1162,7 +1219,8 @@ def render_system(client: ApiClient, health: dict, retention: dict,
                         "calibrated": True,
                         "certificate": certificate,
                     })
-                    st.success("校准记录已保存")
+                    st.session_state["calibration_notice"] = (
+                        f"已保存校准 #{saved['id']}，重新排队 {saved['requeued_files']} 个文件。")
                     st.rerun()
                 except Exception as exc:
                     st.error(f"保存校准失败：{exc}")
@@ -1223,8 +1281,7 @@ def safe_page() -> None:
 
     if retention.get("mode") == "debug":
         st.info("调试模式：保留全部原始音频与事件音频，不执行删除。")
-    if not health.get("calibrated", False):
-        st.warning("当前未校准/相对模式；剂量与 LEX 结论不可用于合规判定。")
+    st.caption("校准状态以各文件和窗口为准。相对读数不可用于剂量或合规判定。")
 
     pages = ["实时监控", "历史数据", "文件结果", "会话管理", "系统状态"]
     if hasattr(st, "segmented_control"):
@@ -1236,7 +1293,7 @@ def safe_page() -> None:
     # Only the selected page is executed.  This avoids four eager API queries
     # on every rerun and keeps the live fragment responsive.
     if page == "实时监控":
-        render_realtime(client, channel)
+        render_realtime(client, channel, compare_channels)
     elif page == "历史数据":
         render_history(client, channel, compare_channels)
     elif page == "文件结果":

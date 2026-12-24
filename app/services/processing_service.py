@@ -7,6 +7,7 @@ that ``observer.join()`` never waits for a long file.
 from __future__ import annotations
 
 import logging
+from dataclasses import asdict
 import queue
 import threading
 import time
@@ -159,12 +160,13 @@ class ProcessingService:
                 self._queue.qsize())
         return enqueued
 
-    def requeue_quarantined(self) -> int:
+    def requeue_quarantined(self, channel: str | None = None) -> int:
         """Retry files held for missing calibration after calibration changes."""
         if not self._started or not self._worker.is_alive():
             return 0
         count = 0
-        for raw in self.repo.job_file_paths(("quarantined",)):
+        for raw in self.repo.job_file_paths(
+                ("quarantined",), channel=channel, calibration_only=True):
             path = Path(raw)
             with self._enqueue_lock:
                 self._known_files.pop(path, None)
@@ -276,15 +278,16 @@ class ProcessingService:
     def process_path(self, path: str | Path,
                      channel: str | None = None) -> None:
         path = Path(path)
+        pairs = TdmsChannelSource.channel_plan(path)
         if channel:
-            internal = TdmsChannelSource.list_channels(path)
-            # Explicit channel can be a logical name (e.g. CH1 from a file
-            # whose internal channel is "Microphone") or an internal name.
-            source_channel = channel if channel in internal else (
-                internal[0] if internal else None)
-            pairs = [(channel, source_channel)]
-        else:
-            pairs = TdmsChannelSource.channel_plan(path)
+            # A logical name such as CH1:Right must resolve to Right, even
+            # when the first physical channel in the file is Left.
+            selected = [entry for entry in pairs if entry[0] == channel]
+            if not selected:
+                selected = [(channel, source) for _, source in pairs if source == channel]
+            if len(selected) != 1:
+                raise ValueError(f"missing or ambiguous TDMS channel {channel!r}")
+            pairs = selected
         for logical, source_channel in pairs:
             self._process_channel(path, logical, source_channel)
 
@@ -323,8 +326,8 @@ class ProcessingService:
             self.repo.mark_job(job["id"], "quarantined", message)
             return
 
-        current_cal = self.repo.current_calibration()
-        calibration_id = current_cal.get("id") if current_cal else None
+        calibration_id = None
+        snapshot = None
         source = None
         source_handed_off = False
         file_result_id: int | None = None
@@ -333,18 +336,20 @@ class ProcessingService:
                 path, channel=source_channel,
                 fallback_fs=self.settings.tdms_fallback_fs)
             file_calibration = source.calibration()
-            # A file with an explicit Pa/V sensitivity is authoritative.  A
-            # raw/counts file uses the latest system calibration record.
-            if (not file_calibration.calibrated and current_cal
-                    and current_cal.get("calibrated")):
-                file_calibration = Calibration(
-                    name=str(current_cal.get("name", "system")),
-                    unit=str(current_cal.get("unit", "counts")),
-                    pa_per_unit=float(current_cal.get("pa_per_unit", 1.0)),
-                    offset_pa=float(current_cal.get("offset_pa", 0.0)),
-                    offset_db=float(current_cal.get("offset_db", 0.0)),
-                    calibrated=True,
-                )
+            origin = "tdms" if file_calibration.calibrated else "raw"
+            applied = {}
+            if not file_calibration.calibrated:
+                current = self.repo.current_calibration(channel)
+                if (current and current["calibrated"]
+                        and current["unit"].strip().casefold()
+                        == file_calibration.unit.strip().casefold()):
+                    applied = current
+                    calibration_id = current["id"]
+                    origin = "channel" if current["channel"] else "global"
+                    file_calibration = Calibration(**{
+                        k: current[k] for k in Calibration.__dataclass_fields__})
+            snapshot = {**applied, **asdict(file_calibration), "source": origin,
+                        "id": calibration_id, "logical_channel": channel}
             if self.settings.require_calibration and not file_calibration.calibrated:
                 message = "calibration required before processing"
                 logger.warning("%s file=%s channel=%s", message,
@@ -380,6 +385,10 @@ class ProcessingService:
                 event_config=event_config,
             )
             key = (session_id, channel)
+            # Close any pending event before switching calibration/session.
+            for old_key in list(self._captures):
+                if old_key[1] == channel and old_key != key:
+                    self._flush_captures(old_key)
             source_handed_off = True
             result = process_tdms_file(
                 path, config, channel=channel,
@@ -389,7 +398,7 @@ class ProcessingService:
                 capture=self._captures.get(key),
                 flush_capture=False,
                 on_window=lambda row, fid=file_result_id: self._on_window(
-                    session_id, channel, row, fid),
+                    session_id, channel, row, fid, calibration_id),
                 on_event=lambda clip, fid=file_result_id: self._on_event(
                     session_id, channel, clip, fid),
             )
@@ -404,7 +413,7 @@ class ProcessingService:
             self.repo.finalize_file_result(
                 file_result_id, result.summary, status="done",
                 event_count=len(result.events),
-                sample_rate=result.sample_rate)
+                sample_rate=result.sample_rate, calibration=snapshot)
             self.repo.update_file_result_counts(
                 file_result_id, overload_count, invalid_ratio)
         except Exception as exc:
@@ -412,7 +421,8 @@ class ProcessingService:
                              channel)
             if file_result_id is not None:
                 self.repo.finalize_file_result(
-                    file_result_id, None, status="failed", error=str(exc))
+                    file_result_id, None, status="failed", error=str(exc),
+                    calibration=snapshot)
             self.repo.mark_job(job["id"], "failed", str(exc))
             if source is not None and not source_handed_off:
                 try:
@@ -427,7 +437,9 @@ class ProcessingService:
         logger.info("process done file=%s channel=%s", path.name, channel)
 
     def _on_window(self, session_id: str, channel: str, row,
-                   file_result_id: int | None = None) -> None:
+                   file_result_id: int | None = None,
+                   calibration_id: int | None = None) -> None:
+        row.calibration_id = calibration_id
         self.repo.insert_time_history(session_id, row,
                                       file_result_id=file_result_id)
         if self.event_bus is not None:
@@ -440,10 +452,12 @@ class ProcessingService:
         self.repo.insert_event(session_id, channel, clip,
                                file_result_id=file_result_id)
         if self.event_bus is not None:
-            self.event_bus.publish({"type": "event", "item": clip.to_dict()})
+            self.event_bus.publish({"type": "event", "item": {**clip.to_dict(), "channel": channel}})
 
-    def _flush_captures(self) -> None:
+    def _flush_captures(self, only: tuple[str, str] | None = None) -> None:
         for (session_id, channel), capture in list(self._captures.items()):
+            if only is not None and only != (session_id, channel):
+                continue
             try:
                 clip = capture.flush()
                 if clip is not None:

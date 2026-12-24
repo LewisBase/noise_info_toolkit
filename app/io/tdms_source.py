@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -59,12 +60,11 @@ class TdmsChannelSource:
     def list_channels(path: str | Path) -> list[str]:
         """Return channel names across all groups (lazy import of nptdms)."""
         from nptdms import TdmsFile
-        names: list[str] = []
         with TdmsFile.open(str(path)) as tdms:
-            for group in tdms.groups():
-                for channel in group.channels():
-                    names.append(str(channel.name))
-        return names
+            channels = [c for group in tdms.groups() for c in group.channels()]
+            counts = Counter(c.name for c in channels)
+            # Only qualify ambiguous names, preserving existing calibration keys.
+            return [str(c.path if counts[c.name] > 1 else c.name) for c in channels]
 
     @staticmethod
     def channel_plan(path: str | Path) -> list[tuple[str, str]]:
@@ -93,12 +93,14 @@ class TdmsChannelSource:
             groups = list(self._tdms.groups())
             if not groups:
                 raise ValueError(f"no groups in TDMS file: {self.path}")
-            self.group = next((g for g in groups if g.name == group), groups[0])
-            channels = list(self.group.channels())
-            if not channels:
-                raise ValueError(f"no channels in group {self.group.name}")
-            self.channel = next((c for c in channels if c.name == channel),
-                                channels[0])
+            candidates = [(g, c) for g in groups if group is None or g.name == group
+                          for c in g.channels()]
+            if channel is not None:
+                candidates = [(g, c) for g, c in candidates
+                              if c.name == channel or getattr(c, "path", None) == channel]
+            if not candidates or (channel is not None and len(candidates) != 1):
+                raise ValueError(f"missing or ambiguous TDMS channel {channel!r} in {self.path}")
+            self.group, self.channel = candidates[0]
             self.properties = dict(
                 getattr(self.channel, "properties", {}) or {})
             self.channel_name = str(getattr(self.channel, "name",

@@ -43,7 +43,14 @@ class Database:
                 "review_note": "TEXT",
                 "file_result_id": "INTEGER",
             },
+            "calibrations": {
+                "display_name": "VARCHAR(100)", "channel": "VARCHAR(128)",
+                "microphone": "VARCHAR(128)",
+            },
+            "file_results": {"calibration_json": "TEXT"},
             "time_history": {
+                "energy_seconds_json": "TEXT",
+                "calibration_id": "INTEGER",
                 "file_result_id": "INTEGER",
                 "recorded_at": "VARCHAR(32)",
             },
@@ -56,6 +63,9 @@ class Database:
                     if name not in existing:
                         conn.exec_driver_sql(
                             f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            conn.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_calibration_channel_id "
+                "ON calibrations(channel,id)")
             # Retried files look up their existing window by
             # (file_result_id, timestamp_utc); keep that lookup indexed even on
             # databases created before file_result_id existed.
